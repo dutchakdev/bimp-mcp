@@ -37,6 +37,15 @@ Auto-paginate any readList endpoint. Handles offset, cursor, and page pagination
 
 **Always use `enrich: true`** for salesInvoice, specification, purchaseInvoice, production-order — their readList data is incomplete.
 
+**Client-side filters** (applied locally because the server ignores these on nomenclature endpoints): `filters.article`, `filters.articleContains`, `filters.isKit`. All other filter keys flow through to the API.
+
+### bimp_nomenclature_findByArticle
+Paginate + locally filter nomenclature by article. Faster than `bimp_fetch_all` when you know the SKU.
+
+```json
+{ "article": "HL-DTK-TBNU", "exact": true }
+```
+
 ### bimp_batch_read
 Read multiple items by UUID in parallel.
 
@@ -61,15 +70,60 @@ Update multiple items in parallel. Works for create too.
 
 ## Extended Nomenclature Tools
 
-For planning/accounting fields not in the standard API:
+For planning/accounting fields and kit (набір) support not in the standard API:
 
 | Tool | Purpose |
 |------|---------|
-| `bimp_nomenclatures_read` | Full product card with minStock, maxStock, speedOfDemand, etc. |
-| `bimp_nomenclatures_upsert` | Create/update with planning fields |
+| `bimp_nomenclatures_read` | Full product card with minStock, maxStock, speedOfDemand, kit composition |
+| `bimp_nomenclatures_upsert` | Create/update with planning fields, kit composition, VAT/expense accounts |
 | `bimp_nomenclatures_readList` | List all with minStock |
+| `bimp_nomenclature_findByArticle` | Find by article/SKU — paginates and filters locally (server-side article filter is broken) |
 
-Note: these use `/org2/nomenclatures/` (plural) — different from `/org2/nomenclature/` (singular).
+### Two parallel API surfaces
+
+BIMP exposes two nomenclature surfaces. Pick the right one:
+
+| What | Documented singular (`/org2/nomenclature/*`) | Internal plural (`/org2/nomenclatures/*`) |
+|------|----------------------------------------------|------------------------------------------|
+| readList | `api-readList` | `readList` |
+| read | `api-read` (partial fields) | `read` (full card incl. `СоставНабора`, `МинимальныйОстаток`) |
+| create | `api-create` (strict schema, **rejects `isKit`**) | `upsert` (no uuid = create) |
+| update | `api-update` (strict schema) | `upsert` (with uuid = update) |
+
+**Rule of thumb:** planning fields or kits → plural (`bimp_nomenclatures_*`). Everything else → singular.
+
+### Creating a kit (набір)
+
+`bimp_nomenclatures_upsert` accepts high-level kit fields. Pass `kitComposition` and the tool fetches each component, computes `Ссылка` (1C inside-out GUID encoding), and builds the full 1C `СоставНабора` payload:
+
+```json
+{
+  "name": "Display Tips Nude Collection",
+  "article": "HL-DTK-TBNU",
+  "kitComposition": [
+    { "nomenclatureUuid": "<comp-uuid-1>", "quantity": 1 },
+    { "nomenclatureUuid": "<comp-uuid-2>", "quantity": 2 }
+  ],
+  "unitOfMeasurementUuid": "c1e185d0-5644-11eb-9d11-00155db7d90a",
+  "vatRateUuid": "0411f5f4-8bbc-11eb-9d1f-00155d4ff206",
+  "expenseAccountUuid": "4b2b1d79-a1ba-11eb-9d21-00155d4ff206"
+}
+```
+
+To update a kit, add `uuid`. Reference GUIDs above are Ukrainian defaults (Без ПДВ / Незавершене виробництво / шт); fetch real ones from your company if different.
+
+### Common 400/422 errors
+
+| Error | Cause | Fix |
+|-------|-------|-----|
+| `headers must have required property 'access-token'` | Used `Authorization: Bearer` on auth or API request | Use `access-token: <token>` on every call |
+| `Номенклатура з найменуванням: X вже створена` | Name is globally unique across nomenclatures | Add a suffix (e.g. `... Collection`, `... Kit`) or upsert with existing uuid |
+| `pagination.count must be ≤ 100` | Requested page > 100 | Max page size is 100; paginate |
+| 422 from `/api-create` with `isKit` | Singular endpoint's schema rejects `isKit` | Use `bimp_nomenclatures_upsert` instead |
+
+### Name uniqueness
+
+`Наименование` is globally unique. A product `"Display Tips Tint Base «Nude»"` can't coexist with a kit of the same name. Before bulk-creating kits, check for collisions and add a suffix like `Collection` or `Kit`.
 
 ## Auth Tools
 

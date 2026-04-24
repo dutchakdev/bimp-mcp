@@ -65,6 +65,60 @@ Counterparty (supplier)
 3. **Max page size is 100** for offset/count pagination.
 4. **All mutations are POST** — even updates and deletes.
 5. **UUID is the primary key** for all entities.
+6. **`access-token` header, not `Authorization: Bearer`.** All requests — including `api-selectCompany` — authenticate via a header literally named `access-token`. After `api-login` use `accessToken` there; after `api-selectCompany` use `companyAccessToken`.
+7. **`Наименование` is globally unique** across nomenclatures. Collisions on create return 400. Add a suffix (e.g. `Collection`, `Kit`) to disambiguate.
+
+## Authentication Flow
+
+```
+POST /org2/auth/api-login            (no header)
+  -> { accessToken, refreshToken }
+
+POST /org2/auth/api-selectCompany    (header: access-token: <accessToken>)
+  body: { uuid } or { code }
+  -> { companyAccessToken }
+
+POST /org2/<anything>                (header: access-token: <companyAccessToken>)
+```
+
+Python smoke test:
+
+```python
+resp = requests.post(f"{base}/org2/auth/api-login",
+    json={"email": email, "password": password})
+access_token = resp.json()["data"]["accessToken"]
+
+resp = requests.post(f"{base}/org2/auth/api-selectCompany",
+    json={"code": "000001398"},
+    headers={"access-token": access_token})
+company_token = resp.json()["data"]["companyAccessToken"]
+
+# All subsequent calls:
+headers = {"access-token": company_token}
+```
+
+## Two Nomenclature API Surfaces
+
+- `/org2/nomenclature/*` (singular, camelCase, strict schema) — documented. Does NOT support kits (`isKit` is rejected by `api-create`).
+- `/org2/nomenclatures/*` (plural, 1C-style Russian/Ukrainian field names) — internal, used by web UI. Single `upsert` endpoint for both create and update. Only surface that supports kits (наборів) and full planning fields.
+
+MCP: `bimp_nomenclatures_*` wrappers hide the 1C field names (minStock ↔ МинимальныйОстаток, etc.) and handle kit composition. Use them for planning fields and kits.
+
+## `Ссылка` — 1C Inside-Out GUID Encoding
+
+Kit components reference their parent nomenclature via a `Ссылка` field: base64 of the UUID bytes reordered using 1C's inside-out layout:
+
+```python
+import base64, uuid
+
+def uuid_to_reference(uuid_str: str) -> str:
+    b = uuid.UUID(uuid_str).bytes
+    # inside-out: b[8..10] + b[10..16] + b[6..8] + b[4..6] + b[0..4]
+    reordered = b[8:10] + b[10:16] + b[6:8] + b[4:6] + b[0:4]
+    return base64.b64encode(reordered).decode()
+```
+
+Without the correct `Ссылка`, the server accepts the payload but the kit composition is silently broken. `bimp_nomenclatures_upsert` computes this automatically when you pass `kitComposition`.
 
 ## Planning & Accounting Fields
 
