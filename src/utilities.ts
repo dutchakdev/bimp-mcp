@@ -4,7 +4,12 @@ import type { ToolDefinition } from "./tool-generator.js";
 export interface UtilityTool {
   name: string;
   description: string;
-  inputSchema: { type: "object"; properties: Record<string, unknown>; required?: string[] };
+  inputSchema: {
+    type: "object";
+    properties: Record<string, unknown>;
+    required?: string[];
+    additionalProperties?: boolean;
+  };
   handler: (params: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -73,6 +78,48 @@ async function batchReadUuids(
   return { items, errors };
 }
 
+// Filters the BIMP server ignores on /org2/nomenclature/api-readList (confirmed by
+// integration testing). We paginate unfiltered and apply these locally. Other keys
+// (nameContains, periodable, etc.) still flow through to the API.
+const CLIENT_FILTER_KEYS = ["article", "articleContains", "isKit"] as const;
+
+function splitFilters(filters: Record<string, unknown>): {
+  serverFilters: Record<string, unknown>;
+  clientFilters: Record<string, unknown>;
+} {
+  const serverFilters: Record<string, unknown> = {};
+  const clientFilters: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(filters)) {
+    if ((CLIENT_FILTER_KEYS as readonly string[]).includes(key)) {
+      clientFilters[key] = value;
+    } else {
+      serverFilters[key] = value;
+    }
+  }
+  return { serverFilters, clientFilters };
+}
+
+function matchesClientFilters(
+  item: Record<string, unknown>,
+  filters: Record<string, unknown>
+): boolean {
+  if (Object.keys(filters).length === 0) return true;
+
+  const article = String(item.article ?? item["Артикул"] ?? "").toLowerCase();
+  const isKit = item.isKit ?? item["ЭтоНабор"];
+
+  if (typeof filters.article === "string") {
+    if (article !== (filters.article as string).toLowerCase()) return false;
+  }
+  if (typeof filters.articleContains === "string") {
+    if (!article.includes((filters.articleContains as string).toLowerCase())) return false;
+  }
+  if (typeof filters.isKit === "boolean") {
+    if (Boolean(isKit) !== filters.isKit) return false;
+  }
+  return true;
+}
+
 function createFetchAllTool(
   client: BimpClient,
   toolMap: Map<string, ToolDefinition>
@@ -83,6 +130,9 @@ function createFetchAllTool(
       "Auto-paginate any readList endpoint to fetch all items. " +
       "Supports offset, cursor, page, and none pagination types. " +
       "Use enrich=true to call the corresponding read endpoint for full details on each item.\n\n" +
+      "Client-side filters (applied AFTER pagination, because the server ignores them on /org2/nomenclature/*): " +
+      "filters.article (exact), filters.articleContains, filters.isKit. " +
+      "Other filter keys (nameContains, periodable, etc.) are passed through to the API as-is.\n\n" +
       "IMPORTANT: Always set limit (recommended: 50 with enrich, 200 without) to avoid response truncation. " +
       "Use skip to paginate through results: first call skip=0 limit=50, then skip=50 limit=50, etc. " +
       "If the response contains _truncated, use skip and limit to get remaining items.",
@@ -107,7 +157,7 @@ function createFetchAllTool(
         },
         filters: {
           type: "object",
-          description: "Additional filter parameters to pass through to the API",
+          description: "Filter parameters. Known client-side keys (article, articleContains, name, nameContains, isKit) are applied locally after pagination. All others are passed to the API.",
         },
       },
       required: ["tool"],
@@ -117,9 +167,13 @@ function createFetchAllTool(
       const skip = (params.skip as number) ?? 0;
       const limit = params.limit as number | undefined;
       const enrich = params.enrich as boolean | undefined;
-      const filters = (params.filters ?? {}) as Record<string, unknown>;
-      // Effective limit accounts for skip: fetch skip+limit items, then slice
-      const fetchLimit = limit ? skip + limit : undefined;
+      const rawFilters = (params.filters ?? {}) as Record<string, unknown>;
+      const { serverFilters, clientFilters } = splitFilters(rawFilters);
+      const hasClientFilters = Object.keys(clientFilters).length > 0;
+      // Effective limit accounts for skip: fetch skip+limit items, then slice.
+      // With client-side filters we can't pre-limit the API fetch because the
+      // server returns unfiltered pages — we have to paginate fully then filter.
+      const fetchLimit = limit && !hasClientFilters ? skip + limit : undefined;
 
       const toolDef = toolMap.get(toolName);
       if (!toolDef) {
@@ -133,7 +187,7 @@ function createFetchAllTool(
         let offset = 0;
         while (true) {
           const requestParams: Record<string, unknown> = {
-            ...filters,
+            ...serverFilters,
             pagination: { offset, count: PAGE_SIZE },
           };
 
@@ -161,7 +215,7 @@ function createFetchAllTool(
         let cursor: string | undefined;
         while (true) {
           const requestParams: Record<string, unknown> = {
-            ...filters,
+            ...serverFilters,
             ...(cursor ? { cursor } : {}),
             count: PAGE_SIZE,
           };
@@ -189,7 +243,7 @@ function createFetchAllTool(
         let page = 1;
         while (true) {
           const requestParams: Record<string, unknown> = {
-            ...filters,
+            ...serverFilters,
             page,
             pageSize: PAGE_SIZE,
           };
@@ -216,7 +270,7 @@ function createFetchAllTool(
         }
       } else {
         // paginationType === "none" — single request
-        const requestParams: Record<string, unknown> = { ...filters };
+        const requestParams: Record<string, unknown> = { ...serverFilters };
 
         const response = (await client.request(
           toolDef.metadata.method,
@@ -232,10 +286,20 @@ function createFetchAllTool(
         }
       }
 
+      // Apply client-side filters before skip/limit
+      if (hasClientFilters) {
+        allItems = allItems.filter((item) => matchesClientFilters(item, clientFilters));
+      }
+
       // Apply skip — slice off the first `skip` items
       const totalFetched = allItems.length;
       if (skip > 0) {
         allItems = allItems.slice(skip);
+      }
+
+      // When client filters were applied we didn't pre-limit the API fetch; trim now.
+      if (hasClientFilters && limit && allItems.length > limit) {
+        allItems = allItems.slice(0, limit);
       }
 
       // Enrich: call the read endpoint for each item
@@ -387,6 +451,76 @@ function createBulkUpdateTool(
   };
 }
 
+function createFindByArticleTool(
+  client: BimpClient,
+  toolMap: Map<string, ToolDefinition>
+): UtilityTool {
+  return {
+    name: "bimp_nomenclature_findByArticle",
+    description:
+      "Find nomenclature records by article (SKU). Server-side article filtering on " +
+      "/org2/nomenclature/api-readList is unreliable, so this tool paginates and filters " +
+      "locally. Use exact=false for substring match.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        article: { type: "string", description: "Article value to match" },
+        exact: {
+          type: "boolean",
+          description: "When true (default), only exact case-insensitive matches are returned; when false, substring.",
+        },
+        limit: {
+          type: "number",
+          description: "Max matching items to return (default 50).",
+        },
+      },
+      required: ["article"],
+    },
+    handler: async (params: Record<string, unknown>) => {
+      const article = String(params.article ?? "").trim();
+      if (!article) {
+        throw new Error("article is required");
+      }
+      const exact = (params.exact as boolean | undefined) ?? true;
+      const limit = (params.limit as number | undefined) ?? 50;
+
+      const toolDef = toolMap.get("bimp_nomenclature_readList");
+      if (!toolDef) {
+        throw new Error("bimp_nomenclature_readList not available");
+      }
+
+      const needle = article.toLowerCase();
+      const matches: Array<Record<string, unknown>> = [];
+
+      let offset = 0;
+      while (matches.length < limit) {
+        const response = (await client.request(
+          toolDef.metadata.method,
+          toolDef.metadata.path,
+          { pagination: { offset, count: PAGE_SIZE } }
+        )) as { success: boolean; data: Array<Record<string, unknown>> };
+
+        const page = response.data ?? [];
+        if (page.length === 0) break;
+
+        for (const item of page) {
+          const itemArticle = String(item.article ?? item["Артикул"] ?? "").toLowerCase();
+          const hit = exact ? itemArticle === needle : itemArticle.includes(needle);
+          if (hit) {
+            matches.push(item);
+            if (matches.length >= limit) break;
+          }
+        }
+
+        if (page.length < PAGE_SIZE) break;
+        offset += PAGE_SIZE;
+      }
+
+      return { items: matches, count: matches.length };
+    },
+  };
+}
+
 export function createUtilityTools(
   client: BimpClient,
   toolMap: Map<string, ToolDefinition>
@@ -395,5 +529,6 @@ export function createUtilityTools(
     createFetchAllTool(client, toolMap),
     createBatchReadTool(client, toolMap),
     createBulkUpdateTool(client, toolMap),
+    createFindByArticleTool(client, toolMap),
   ];
 }

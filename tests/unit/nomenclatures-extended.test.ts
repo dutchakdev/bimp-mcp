@@ -3,6 +3,7 @@ import {
   FIELD_MAP,
   toEnglish,
   toCyrillic,
+  uuidToReference,
   createNomenclaturesTools,
 } from "../../src/nomenclatures-extended.js";
 import type { UtilityTool } from "../../src/utilities.js";
@@ -102,6 +103,30 @@ describe("Field mapping", () => {
     };
     const roundTripped = toEnglish(toCyrillic(original));
     expect(roundTripped).toEqual(original);
+  });
+});
+
+describe("uuidToReference", () => {
+  it("encodes a UUID using 1C inside-out byte order", () => {
+    // bytes: 88 99 aa bb cc dd ee ff 66 77 44 55 00 11 22 33
+    // reordered: 88 99 | aa bb cc dd ee ff | 66 77 | 44 55 | 00 11 22 33
+    expect(uuidToReference("00112233-4455-6677-8899-aabbccddeeff"))
+      .toBe("iJmqu8zd7v9md0RVABEiMw==");
+  });
+
+  it("is deterministic", () => {
+    const a = uuidToReference("c1e185d0-5644-11eb-9d11-00155db7d90a");
+    const b = uuidToReference("c1e185d0-5644-11eb-9d11-00155db7d90a");
+    expect(a).toBe(b);
+  });
+
+  it("produces 24-char base64 output", () => {
+    const out = uuidToReference("c1e185d0-5644-11eb-9d11-00155db7d90a");
+    expect(out).toHaveLength(24);
+  });
+
+  it("throws on invalid UUID", () => {
+    expect(() => uuidToReference("not-a-uuid")).toThrow();
   });
 });
 
@@ -252,6 +277,76 @@ describe("bimp_nomenclatures_upsert", () => {
     const result = (await tool.handler({ name: "Product" })) as { uuid: string };
 
     expect(result).toEqual({ uuid: "created-uuid" });
+  });
+
+  it("wraps reference UUIDs into nested 1C objects", async () => {
+    const mockRequest = client.request as ReturnType<typeof vi.fn>;
+    mockRequest.mockResolvedValueOnce({
+      success: true,
+      data: { GUID: "created" },
+    });
+
+    const tool = getUpsertTool();
+    await tool.handler({
+      name: "Product",
+      unitOfMeasurementUuid: "unit-uuid",
+      vatRateUuid: "vat-uuid",
+      expenseAccountUuid: "expense-uuid",
+    });
+
+    const body = mockRequest.mock.calls[0][2] as Record<string, unknown>;
+    expect(body["ЕдиницаИзмерения"]).toEqual({ GUID: "unit-uuid" });
+    expect(body["СтавкаНДС"]).toEqual({ GUID: "vat-uuid" });
+    expect(body["СчетУчетаЗатрат"]).toEqual({ GUID: "expense-uuid" });
+  });
+
+  it("creates a kit: fetches components, builds СоставНабора with Ссылка", async () => {
+    const mockRequest = client.request as ReturnType<typeof vi.fn>;
+    // First call: read component details
+    mockRequest.mockResolvedValueOnce({
+      success: true,
+      data: {
+        GUID: "comp-1",
+        Наименование: "Component A",
+        Артикул: "COMP-A",
+        Код: "1001",
+        ЕдиницаИзмерения: { GUID: "unit-uuid", Наименование: "шт" },
+      },
+    });
+    // Second call: the upsert
+    mockRequest.mockResolvedValueOnce({
+      success: true,
+      data: { GUID: "kit-uuid" },
+    });
+
+    const tool = getUpsertTool();
+    const result = (await tool.handler({
+      name: "My Kit",
+      article: "KIT-001",
+      kitComposition: [
+        { nomenclatureUuid: "00112233-4455-6677-8899-aabbccddeeff", quantity: 2 },
+      ],
+    })) as { uuid: string };
+
+    expect(result).toEqual({ uuid: "kit-uuid" });
+
+    const readCall = mockRequest.mock.calls[0];
+    expect(readCall[1]).toBe("/org2/nomenclatures/read");
+    expect(readCall[2]).toEqual({
+      lang: "ru",
+      uid: "00112233-4455-6677-8899-aabbccddeeff",
+    });
+
+    const upsertBody = mockRequest.mock.calls[1][2] as Record<string, unknown>;
+    expect(upsertBody["ЭтоНабор"]).toBe(true);
+    const composition = upsertBody["СоставНабора"] as Array<Record<string, unknown>>;
+    expect(composition).toHaveLength(1);
+    const nom = composition[0]["Номенклатура"] as Record<string, unknown>;
+    expect(nom["GUID"]).toBe("00112233-4455-6677-8899-aabbccddeeff");
+    expect(nom["Ссылка"]).toBe("iJmqu8zd7v9md0RVABEiMw==");
+    expect(nom["Наименование"]).toBe("Component A");
+    expect(nom["Артикул"]).toBe("COMP-A");
+    expect(composition[0]["Количество"]).toBe(2);
   });
 });
 

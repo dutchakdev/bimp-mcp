@@ -151,6 +151,132 @@ describe("bimp_fetch_all", () => {
   });
 });
 
+describe("bimp_fetch_all client-side filters", () => {
+  let client: ReturnType<typeof createMockClient>;
+  let tools: UtilityTool[];
+
+  beforeEach(() => {
+    client = createMockClient();
+    const toolMap = createToolMap([nomenclatureReadList, nomenclatureRead]);
+    tools = createUtilityTools(client as unknown as BimpClient, toolMap);
+  });
+
+  function getFetchAll() {
+    return tools.find((t) => t.name === "bimp_fetch_all")!;
+  }
+
+  it("does not forward article filter to the API", async () => {
+    const mockRequest = client.request as ReturnType<typeof vi.fn>;
+    mockRequest.mockResolvedValueOnce({ success: true, data: [] });
+
+    const fetchAll = getFetchAll();
+    await fetchAll.handler({
+      tool: "bimp_nomenclature_readList",
+      filters: { article: "HL-TB-001", nameContains: "tip" },
+    });
+
+    const body = mockRequest.mock.calls[0][2] as Record<string, unknown>;
+    expect(body).not.toHaveProperty("article");
+    expect(body).toHaveProperty("nameContains", "tip");
+  });
+
+  it("filters by article exact match locally", async () => {
+    const mockRequest = client.request as ReturnType<typeof vi.fn>;
+    mockRequest.mockResolvedValueOnce({
+      success: true,
+      data: [
+        { uuid: "u1", article: "HL-TB-001" },
+        { uuid: "u2", article: "HL-TB-002" },
+        { uuid: "u3", article: "HL-TB-001" },
+      ],
+    });
+
+    const fetchAll = getFetchAll();
+    const result = (await fetchAll.handler({
+      tool: "bimp_nomenclature_readList",
+      filters: { article: "HL-TB-001" },
+    })) as { items: Array<{ uuid: string }>; count: number };
+
+    expect(result.count).toBe(2);
+    expect(result.items.map((i) => i.uuid)).toEqual(["u1", "u3"]);
+  });
+
+  it("filters by isKit locally", async () => {
+    const mockRequest = client.request as ReturnType<typeof vi.fn>;
+    mockRequest.mockResolvedValueOnce({
+      success: true,
+      data: [
+        { uuid: "u1", isKit: true },
+        { uuid: "u2", isKit: false },
+      ],
+    });
+
+    const fetchAll = getFetchAll();
+    const result = (await fetchAll.handler({
+      tool: "bimp_nomenclature_readList",
+      filters: { isKit: true },
+    })) as { items: Array<{ uuid: string }>; count: number };
+
+    expect(result.count).toBe(1);
+    expect(result.items[0].uuid).toBe("u1");
+  });
+});
+
+describe("bimp_nomenclature_findByArticle", () => {
+  let client: ReturnType<typeof createMockClient>;
+  let tools: UtilityTool[];
+
+  beforeEach(() => {
+    client = createMockClient();
+    const toolMap = createToolMap([nomenclatureReadList]);
+    tools = createUtilityTools(client as unknown as BimpClient, toolMap);
+  });
+
+  function getFindByArticle() {
+    return tools.find((t) => t.name === "bimp_nomenclature_findByArticle")!;
+  }
+
+  it("returns exact matches only by default", async () => {
+    const mockRequest = client.request as ReturnType<typeof vi.fn>;
+    mockRequest.mockResolvedValueOnce({
+      success: true,
+      data: [
+        { uuid: "u1", article: "HL-TB-001" },
+        { uuid: "u2", article: "HL-TB-0010" },
+      ],
+    });
+
+    const find = getFindByArticle();
+    const result = (await find.handler({ article: "HL-TB-001" })) as {
+      items: Array<{ uuid: string }>;
+      count: number;
+    };
+
+    expect(result.count).toBe(1);
+    expect(result.items[0].uuid).toBe("u1");
+  });
+
+  it("substring match with exact=false", async () => {
+    const mockRequest = client.request as ReturnType<typeof vi.fn>;
+    mockRequest.mockResolvedValueOnce({
+      success: true,
+      data: [
+        { uuid: "u1", article: "HL-TB-001" },
+        { uuid: "u2", article: "HL-TB-0010" },
+        { uuid: "u3", article: "XX-YY-999" },
+      ],
+    });
+
+    const find = getFindByArticle();
+    const result = (await find.handler({ article: "HL-TB", exact: false })) as {
+      items: Array<{ uuid: string }>;
+      count: number;
+    };
+
+    expect(result.count).toBe(2);
+  });
+});
+
 describe("bimp_batch_read", () => {
   let client: ReturnType<typeof createMockClient>;
   let tools: UtilityTool[];
