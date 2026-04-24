@@ -116,7 +116,7 @@ const utilityTools = createUtilityTools(client, toolMap);
 const nomenclaturesTools = createNomenclaturesTools(client);
 
 const server = new McpServer(
-  { name: "bimp-mcp", version: "0.3.3" },
+  { name: "bimp-mcp", version: "0.4.0" },
   { capabilities: { logging: {} } }
 );
 
