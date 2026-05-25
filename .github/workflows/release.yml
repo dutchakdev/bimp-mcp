@@ -43,9 +43,24 @@ jobs:
       - run: npm run build
 
       # Publish to npm
-      - run: npm publish --access public
+      - name: Publish to npm
+        id: npm-publish
+        continue-on-error: true
+        run: |
+          PACKAGE_NAME=$(node -p "require('./package.json').name")
+          PACKAGE_VERSION=$(node -p "require('./package.json').version")
+          if npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "$PACKAGE_NAME@$PACKAGE_VERSION is already published to npm"
+            exit 0
+          fi
+          npm publish --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Report npm publish failure
+        if: steps.npm-publish.outcome == 'failure'
+        run: |
+          echo "::warning::npm publish failed. Check that NPM_TOKEN belongs to a maintainer of the bimp-mcp package. Continuing with GitHub Packages and GitHub Release."
 
       # Publish to GitHub Packages
       - uses: actions/setup-node@v4
@@ -55,16 +70,24 @@ jobs:
           scope: '@dutchakdev'
 
       - name: Publish to GitHub Packages
+        id: github-packages-publish
+        continue-on-error: true
         run: |
+          ORIGINAL_NAME=$(node -p "require('./package.json').name")
+          trap 'npm pkg set name="$ORIGINAL_NAME" >/dev/null 2>&1 || true' EXIT
           cat > .npmrc <<EOF
           @dutchakdev:registry=https://npm.pkg.github.com
           //npm.pkg.github.com/:_authToken=${{ secrets.GITHUB_TOKEN }}
           EOF
           npm pkg set name='@dutchakdev/bimp-mcp'
           npm publish --access public
-          npm pkg set name='bimp-mcp'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Report GitHub Packages publish failure
+        if: steps.github-packages-publish.outcome == 'failure'
+        run: |
+          echo "::warning::GitHub Packages publish failed. Continuing with GitHub Release artifact creation."
 
       # Pack tarball for GitHub Release
       - run: npm pack
