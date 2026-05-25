@@ -7083,6 +7083,207 @@
         }
       }
     },
+    "/org2/contracts/read": {
+      "post": {
+        "tags": [
+          "Contract"
+        ],
+        "description": "Undocumented internal endpoint to read a full contract card with 1C/Russian field names",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "lang": {
+                    "type": "string",
+                    "description": "Response language, usually ru"
+                  },
+                  "uid": {
+                    "format": "uuid",
+                    "type": "string",
+                    "description": "Contract UUID"
+                  }
+                },
+                "required": [
+                  "uid"
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "tokenAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/org2/contracts/upsert": {
+      "post": {
+        "tags": [
+          "Contract"
+        ],
+        "description": "Undocumented internal endpoint to create or update a contract using the full 1C/Russian payload",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "GUID": {
+                    "format": "uuid",
+                    "type": "string",
+                    "description": "Contract UUID. Include for update; omit for create."
+                  },
+                  "ВалютаРасчетов": {
+                    "type": "object",
+                    "description": "Settlement currency object"
+                  },
+                  "ВидВзаиморасчетов": {
+                    "description": "Settlement type"
+                  },
+                  "ВидДоговора": {
+                    "type": "number",
+                    "description": "Contract type code"
+                  },
+                  "Владелец": {
+                    "type": "object",
+                    "description": "Counterparty owner object"
+                  },
+                  "Дата": {
+                    "type": "string",
+                    "description": "Contract date"
+                  },
+                  "ДействителенПо": {
+                    "description": "Valid through date"
+                  },
+                  "КоличествоДнейОтсрочки": {
+                    "type": "number",
+                    "description": "Deferred payment days"
+                  },
+                  "ОсновнойМенеджер": {
+                    "type": "object",
+                    "description": "Main manager object"
+                  },
+                  "Комментарий": {
+                    "type": "string"
+                  },
+                  "Наименование": {
+                    "type": "string",
+                    "description": "Contract name"
+                  },
+                  "НаименованиеДляПечати": {
+                    "type": "string",
+                    "description": "Printable contract name"
+                  },
+                  "НаправлениеДеятельности": {
+                    "type": "object",
+                    "description": "Line of business object"
+                  },
+                  "НомерДоговора": {
+                    "type": "string"
+                  },
+                  "ОрганизацияДляПечати": {
+                    "type": "object",
+                    "description": "Organization object"
+                  },
+                  "Основной": {
+                    "type": "boolean",
+                    "description": "Whether this is the main contract"
+                  },
+                  "ПрайсЛист": {
+                    "type": "object",
+                    "description": "Price list object"
+                  },
+                  "Проект": {
+                    "type": "object",
+                    "description": "Project object"
+                  },
+                  "СогласованоС": {
+                    "description": "Approved with"
+                  },
+                  "ТипСправочник": {
+                    "type": "string"
+                  },
+                  "Статус": {
+                    "type": "object",
+                    "description": "Contract status object"
+                  },
+                  "ИсточникКурсаВалюты": {
+                    "type": "object",
+                    "description": "Currency rate source"
+                  },
+                  "ПроцентРасчетаКурсаВалюты": {
+                    "type": "number"
+                  },
+                  "RecordType": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "tokenAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/org2/invoiceForCustomerPayment/api-insert": {
       "post": {
         "tags": [
@@ -17553,6 +17754,93 @@
                         ]
                       }
                     }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/org2/projects/readDocuments": {
+      "post": {
+        "tags": [
+          "Project"
+        ],
+        "description": "Undocumented internal endpoint to read documents related to a project or counterparty",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "lang": {
+                    "type": "string",
+                    "description": "Response language, usually ru"
+                  },
+                  "Контрагент": {
+                    "format": "uuid",
+                    "type": "string",
+                    "description": "Counterparty UUID"
+                  },
+                  "Проект": {
+                    "format": "uuid",
+                    "type": "string",
+                    "description": "Project UUID"
+                  },
+                  "pagination": {
+                    "type": "object",
+                    "properties": {
+                      "index": {
+                        "minimum": 0,
+                        "default": 0,
+                        "type": "number"
+                      },
+                      "length": {
+                        "minimum": 0,
+                        "default": 20,
+                        "maximum": 100,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "index",
+                      "length"
+                    ]
+                  }
+                },
+                "required": [
+                  "pagination"
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "tokenAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "data": {}
                   },
                   "required": [
                     "success",

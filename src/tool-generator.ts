@@ -43,7 +43,16 @@ function detectPaginationType(
 ): ToolMetadata["paginationType"] {
   if (path.includes("/cursor")) return "cursor";
   const properties = (schema.properties ?? {}) as Record<string, unknown>;
-  if ("pagination" in properties) return "offset";
+  if ("pagination" in properties) {
+    const pagination = properties.pagination as Record<string, unknown>;
+    const paginationProperties = (pagination.properties ?? {}) as Record<
+      string,
+      unknown
+    >;
+    if ("offset" in paginationProperties && "count" in paginationProperties) {
+      return "offset";
+    }
+  }
   if (method === "GET") {
     const params = Object.keys(properties);
     if (params.includes("page") || params.includes("pageSize")) return "page";

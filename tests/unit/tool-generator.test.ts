@@ -35,6 +35,15 @@ describe("pathToToolName", () => {
       "bimp_inventory_read_stock"
     );
   });
+
+  it("converts undocumented internal paths without api prefix", () => {
+    expect(pathToToolName("/org2/contracts/upsert")).toBe(
+      "bimp_contracts_upsert"
+    );
+    expect(pathToToolName("/org2/projects/readDocuments")).toBe(
+      "bimp_projects_readDocuments"
+    );
+  });
 });
 
 describe("generateTools", () => {
@@ -110,6 +119,57 @@ describe("generateTools", () => {
           responses: { "200": { description: "Default Response" } },
         },
       },
+      "/org2/contracts/upsert": {
+        post: {
+          tags: ["Contract"],
+          description: "Internal contract upsert",
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    GUID: { type: "string", format: "uuid" },
+                    Наименование: { type: "string" },
+                  },
+                },
+              },
+            },
+            required: true,
+          },
+          security: [{ tokenAuth: [] }],
+          responses: { "200": { description: "Default Response" } },
+        },
+      },
+      "/org2/projects/readDocuments": {
+        post: {
+          tags: ["Project"],
+          description: "Internal project documents read",
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    Контрагент: { type: "string", format: "uuid" },
+                    pagination: {
+                      type: "object",
+                      properties: {
+                        index: { type: "number" },
+                        length: { type: "number" },
+                      },
+                    },
+                  },
+                  required: ["pagination"],
+                },
+              },
+            },
+            required: true,
+          },
+          security: [{ tokenAuth: [] }],
+          responses: { "200": { description: "Default Response" } },
+        },
+      },
     },
   };
 
@@ -165,5 +225,19 @@ describe("generateTools", () => {
       (t) => t.name === "bimp_inventory_readList"
     )!;
     expect(pageTool.metadata.paginationType).toBe("page");
+  });
+
+  it("generates undocumented internal endpoints", () => {
+    const tools = generateTools(minimalSpec);
+    const contractTool = tools.find((t) => t.name === "bimp_contracts_upsert")!;
+    const projectTool = tools.find(
+      (t) => t.name === "bimp_projects_readDocuments"
+    )!;
+
+    expect(contractTool.metadata.path).toBe("/org2/contracts/upsert");
+    expect(contractTool.inputSchema.properties).toHaveProperty("Наименование");
+    expect(projectTool.metadata.path).toBe("/org2/projects/readDocuments");
+    expect(projectTool.metadata.paginationType).toBe("none");
+    expect(projectTool.inputSchema.required).toEqual(["pagination"]);
   });
 });
