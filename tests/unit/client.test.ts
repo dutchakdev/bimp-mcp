@@ -7,7 +7,7 @@ vi.stubGlobal("fetch", mockFetch);
 
 describe("BimpClient", () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    mockFetch.mockReset();
   });
 
   it("should create client with default base URL", () => {
@@ -165,6 +165,194 @@ describe("BimpClient", () => {
     );
 
     expect(result).toEqual({ success: true, data: [{ uuid: "b" }] });
+  });
+
+  it("should not refresh direct auth on non-token 403 responses", async () => {
+    const client = new BimpClient({
+      email: "test@test.com",
+      password: "pass",
+      companyCode: "000001",
+    });
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: { accessToken: "at-123", refreshToken: "rt-456" },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          success: true,
+          data: { companyAccessToken: "cat-789" },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        json: async () => ({ error: "forbidden" }),
+      });
+
+    await expect(
+      client.request("POST", "/org2/nomenclature/api-readList", {})
+    ).rejects.toThrow("BIMP API error: 403 on POST /org2/nomenclature/api-readList");
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("should use auth service token for each request without direct login", async () => {
+    const client = new BimpClient({
+      authProvider: "service",
+      authUrl: "https://auth.example",
+      authKey: "consumer-key",
+      baseUrl: "https://bimp.example",
+    });
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          tokenType: "companyAccessToken",
+          accessToken: "broker-token-1",
+          version: 1,
+          source: "cache",
+          issuedAt: "2026-05-13T00:00:00.000Z",
+          expiresAt: null,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, data: [{ uuid: "a" }] }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          tokenType: "companyAccessToken",
+          accessToken: "broker-token-2",
+          version: 2,
+          source: "cache",
+          issuedAt: "2026-05-13T00:01:00.000Z",
+          expiresAt: null,
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, data: [{ uuid: "b" }] }),
+      });
+
+    const first = await client.request("POST", "/org2/nomenclature/api-readList", {});
+    const second = await client.request("POST", "/org2/nomenclature/api-readList", {});
+
+    expect(first).toEqual({ success: true, data: [{ uuid: "a" }] });
+    expect(second).toEqual({ success: true, data: [{ uuid: "b" }] });
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+
+    expect(mockFetch.mock.calls[0][0]).toBe("https://auth.example/v1/token");
+    expect(mockFetch.mock.calls[0][1].headers["x-bimp-auth-key"]).toBe("consumer-key");
+    expect(mockFetch.mock.calls[1][0]).toContain("/org2/nomenclature/api-readList");
+    expect(mockFetch.mock.calls[1][1].headers["access-token"]).toBe("broker-token-1");
+    expect(mockFetch.mock.calls[2][0]).toBe("https://auth.example/v1/token");
+    expect(mockFetch.mock.calls[3][1].headers["access-token"]).toBe("broker-token-2");
+  });
+
+  it.each([401, 403, 498])(
+    "should report rejected auth service token and retry once on %i",
+    async (status) => {
+      const client = new BimpClient({
+        authProvider: "service",
+        authUrl: "https://auth.example/",
+        authKey: "consumer-key",
+        baseUrl: "https://bimp.example",
+      });
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            tokenType: "companyAccessToken",
+            accessToken: "broker-token-1",
+            version: 7,
+            source: "cache",
+            issuedAt: "2026-05-13T00:00:00.000Z",
+            expiresAt: null,
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status,
+          json: async () => ({}),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            accepted: true,
+            currentVersion: 8,
+            action: "marked_invalid",
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            tokenType: "companyAccessToken",
+            accessToken: "broker-token-2",
+            version: 8,
+            source: "refresh",
+            issuedAt: "2026-05-13T00:01:00.000Z",
+            expiresAt: null,
+          }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, data: [{ uuid: "b" }] }),
+        });
+
+      const result = await client.request("POST", "/org2/nomenclature/api-readList", {});
+
+      expect(result).toEqual({ success: true, data: [{ uuid: "b" }] });
+      expect(mockFetch).toHaveBeenCalledTimes(5);
+      expect(mockFetch.mock.calls[2][0]).toBe(
+        "https://auth.example/v1/token/report-invalid"
+      );
+      expect(mockFetch.mock.calls[2][1].method).toBe("POST");
+      expect(JSON.parse(mockFetch.mock.calls[2][1].body)).toEqual({
+        version: 7,
+        reason: "bimp_401",
+        details: {
+          endpoint: "/org2/nomenclature/api-readList",
+        },
+      });
+      expect(mockFetch.mock.calls[4][1].headers["access-token"]).toBe("broker-token-2");
+    }
+  );
+
+  it("should reject company switching when auth service provides the company token", async () => {
+    const client = new BimpClient({
+      authProvider: "service",
+      authUrl: "https://auth.example",
+      authKey: "consumer-key",
+    });
+
+    await expect(client.switchCompany("000001")).rejects.toThrow(
+      "Company switching is not available when BIMP_AUTH_PROVIDER=service"
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("should reject company listing when auth service provides the company token", async () => {
+    const client = new BimpClient({
+      authProvider: "service",
+      authUrl: "https://auth.example",
+      authKey: "consumer-key",
+    });
+
+    await expect(client.listCompanies()).rejects.toThrow(
+      "Company listing is only available in direct auth mode"
+    );
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it("should handle GET requests with query params", async () => {

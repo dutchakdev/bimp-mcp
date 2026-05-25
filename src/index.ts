@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as z from "zod";
-import { BimpClient } from "./client.js";
+import { BimpClient, type BimpClientConfig } from "./client.js";
 import { generateTools, type ToolDefinition } from "./tool-generator.js";
 import { createUtilityTools } from "./utilities.js";
 import { createNomenclaturesTools } from "./nomenclatures-extended.js";
@@ -84,12 +84,21 @@ function truncateResponse(result: unknown): string {
   );
 }
 
-const config = {
-  email: process.env.BIMP_EMAIL ?? "",
-  password: process.env.BIMP_PASSWORD ?? "",
-  companyCode: process.env.BIMP_COMPANY_CODE ?? "",
-  baseUrl: process.env.BIMP_BASE_URL,
-};
+const config: BimpClientConfig =
+  process.env.BIMP_AUTH_PROVIDER === "service"
+    ? {
+        authProvider: "service",
+        authUrl: process.env.BIMP_AUTH_URL ?? "",
+        authKey: process.env.BIMP_AUTH_KEY ?? "",
+        baseUrl: process.env.BIMP_BASE_URL,
+      }
+    : {
+        authProvider: "direct",
+        email: process.env.BIMP_EMAIL ?? "",
+        password: process.env.BIMP_PASSWORD ?? "",
+        companyCode: process.env.BIMP_COMPANY_CODE ?? "",
+        baseUrl: process.env.BIMP_BASE_URL,
+      };
 
 const specPath = resolve(__dirname, "..", "bimp-api.json");
 const spec = JSON.parse(readFileSync(specPath, "utf-8"));
@@ -116,7 +125,7 @@ const utilityTools = createUtilityTools(client, toolMap);
 const nomenclaturesTools = createNomenclaturesTools(client);
 
 const server = new McpServer(
-  { name: "bimp-mcp", version: "0.4.0" },
+  { name: "bimp-mcp", version: "0.5.0" },
   { capabilities: { logging: {} } }
 );
 

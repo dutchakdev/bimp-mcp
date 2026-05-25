@@ -26,9 +26,9 @@
 ## Features
 
 - **~135 auto-generated tools** from OpenAPI 3.1 spec — edit `bimp-api.json`, restart, done
-- **3 utility tools** for bulk operations: `bimp_fetch_all`, `bimp_batch_read`, `bimp_bulk_update`
+- **4 utility tools** for bulk operations: `bimp_fetch_all`, `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle`
 - **6 MCP prompts** with ERP domain context, workflow guides, and data analysis patterns
-- **Auto-authentication** — login on first call, transparent token refresh on 401
+- **Auto-authentication** — direct login or service auth broker, transparent token refresh on 401
 
 ## Quick Start
 
@@ -41,11 +41,22 @@
 
 Create a `.env` file (see `.env.example`):
 
+Direct auth:
+
 ```env
 BIMP_BASE_URL=https://app.bimpsoft.com
 BIMP_EMAIL=your@email.com
 BIMP_PASSWORD=your-password
 BIMP_COMPANY_CODE=000001398
+```
+
+Service auth:
+
+```env
+BIMP_AUTH_PROVIDER=service
+BIMP_AUTH_URL=https://platform.hey.ua/bimp-auth
+BIMP_AUTH_KEY=your-service-auth-key
+BIMP_BASE_URL=https://app.bimpsoft.com
 ```
 
 ### 2. Install and run
@@ -105,6 +116,7 @@ Generated from `bimp-api.json` at startup. Naming: `bimp_{entity}_{action}`.
 | `bimp_fetch_all` | Auto-paginate any readList. Supports offset/count, cursor, page/pageSize. Optional `enrich` mode fetches full details per record. |
 | `bimp_batch_read` | Parallel read of full details for an array of UUIDs with configurable concurrency. |
 | `bimp_bulk_update` | Mass update records with batched concurrency and per-item error reporting. |
+| `bimp_nomenclature_findByArticle` | Find nomenclature records by article/SKU with local filtering. |
 
 ## Prompts
 
