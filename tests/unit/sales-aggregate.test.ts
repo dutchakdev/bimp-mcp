@@ -45,6 +45,23 @@ describe("classifyAbc", () => {
     expect(rows.map((r) => r.abc)).toEqual(["A", "B", "C"]);
     expect(rows[0].cumShare).toBeCloseTo(0.8, 5);
   });
+
+  it("classifies a single dominant product as A", () => {
+    const rows = classifyAbc([
+      { productUuid: "x", productName: "x", byMonth: {}, totalRev: 100, totalQty: 1 },
+    ]);
+    expect(rows[0].abc).toBe("A");
+  });
+
+  it("keeps the item that crosses 80% in A (cumulative-before rule)", () => {
+    const rows = classifyAbc([
+      { productUuid: "a", productName: "a", byMonth: {}, totalRev: 50, totalQty: 1 },
+      { productUuid: "b", productName: "b", byMonth: {}, totalRev: 35, totalQty: 1 },
+      { productUuid: "c", productName: "c", byMonth: {}, totalRev: 10, totalQty: 1 },
+      { productUuid: "d", productName: "d", byMonth: {}, totalRev: 5, totalQty: 1 },
+    ]);
+    expect(rows.map((r) => r.abc)).toEqual(["A", "A", "B", "C"]);
+  });
 });
 
 describe("monthToSeason", () => {

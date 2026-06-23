@@ -48,8 +48,14 @@ export function classifyAbc(aggs: ProductAgg[]): AbcRow[] {
   const epsilon = 1e-9;
   return sorted.map((a) => {
     const revShare = a.totalRev / total;
+    // Classify by cumulative share BEFORE this item (standard Pareto convention):
+    // the top item is always A, and the item that crosses 80% stays in A. This
+    // avoids misclassifying a dominant product (e.g. a single 100%-revenue item
+    // would be "C" under a cumulative-inclusive rule).
+    const cumBefore = cum;
     cum += revShare;
-    const abc: "A" | "B" | "C" = cum <= 0.8 + epsilon ? "A" : cum <= 0.95 + epsilon ? "B" : "C";
+    const abc: "A" | "B" | "C" =
+      cumBefore < 0.8 - epsilon ? "A" : cumBefore < 0.95 - epsilon ? "B" : "C";
     return {
       productUuid: a.productUuid, productName: a.productName,
       revenue: a.totalRev, revShare, cumShare: cum, qty: a.totalQty, abc,
