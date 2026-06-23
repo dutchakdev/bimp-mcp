@@ -26,9 +26,10 @@
 ## Features
 
 - **~135 auto-generated tools** from OpenAPI 3.1 spec — edit `bimp-api.json`, restart, done
-- **4 utility tools** for bulk operations: `bimp_fetch_all`, `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle`
+- **5 utility tools** for bulk operations & analytics: `bimp_fetch_all` (with `fields`/`light` projection), `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle`, `bimp_sales_aggregate`
 - **6 MCP prompts** with ERP domain context, workflow guides, and data analysis patterns
 - **Auto-authentication** — direct login or service auth broker, transparent token refresh on 401
+- **Optional JSONL telemetry** — set `BIMP_MCP_LOG_FILE` to record every API call (latency, bytes, status)
 
 ## Quick Start
 
@@ -113,10 +114,11 @@ Generated from `bimp-api.json` at startup. Naming: `bimp_{entity}_{action}`.
 
 | Tool | Purpose |
 |---|---|
-| `bimp_fetch_all` | Auto-paginate any readList. Supports offset/count, cursor, page/pageSize. Optional `enrich` mode fetches full details per record. |
+| `bimp_fetch_all` | Auto-paginate any readList. Supports offset/count, cursor, page/pageSize. Optional `enrich` mode fetches full details per record. `fields=[...]` projects to chosen keys and `light=true` collapses nested objects to `{uuid,name}` to shrink large pages under the response-size limit. |
 | `bimp_batch_read` | Parallel read of full details for an array of UUIDs with configurable concurrency. |
 | `bimp_bulk_update` | Mass update records with batched concurrency and per-item error reporting. |
 | `bimp_nomenclature_findByArticle` | Find nomenclature records by article/SKU with local filtering. |
+| `bimp_sales_aggregate` | Aggregate posted sales by product over a `period`, entirely server-side (paginate + enrich + group), returning a compact matrix instead of thousands of raw invoices. `mode`: `matrix` / `abc` (cumulative-revenue classes) / `seasonality` (seasonal shares + main seasons) / `all`. Designed for ABC and seasonality analysis. |
 
 ## Prompts
 
@@ -128,6 +130,37 @@ Generated from `bimp-api.json` at startup. Naming: `bimp_{entity}_{action}`.
 | `bimp_sales_workflow` | Sales process: order, realization, payment, returns |
 | `bimp_production_workflow` | Production: specification, order, assembly, material write-offs |
 | `bimp_procurement_workflow` | Procurement: supplier invoice, purchase invoice, contracts |
+
+## Telemetry
+
+Set `BIMP_MCP_LOG_FILE` to record every BIMP API call as JSON Lines — one object
+per request with `ts`, `method`, `path`, `params` (truncated), `status`,
+`latencyMs`, and `bytes`. Auth credentials never pass through this path, so they
+are not logged. Telemetry is a no-op when the variable is unset and never throws.
+
+```env
+BIMP_MCP_LOG_FILE=logs/session.jsonl
+```
+
+Summarise a log per endpoint (calls, p50/p95 latency, bytes, errors) with the
+`summarizeFile` helper in `src/request-log.ts`.
+
+> In **service auth** mode, `bimp_auth_listCompanies` returns the active-company
+> context (`{ mode, activeOrganization, note }`) instead of an opaque error,
+> since the company is fixed by the auth-service token.
+
+## Analytics: ABC & seasonality
+
+`bimp_sales_aggregate` computes product-level revenue/quantity, ABC classes (by
+cumulative revenue), and seasonal shares **server-side** over a period — the right
+entry point for ABC and seasonality analysis, since it avoids enriching thousands
+of invoices through the client. The engine is the pure, dependency-free core in
+`src/sales-aggregate.ts`, which you can also import into an offline script when you
+need file (CSV/XLSX) outputs.
+
+> Revenue is FX-normalised to UAH with a static fallback rate (BIMP exposes no rate
+> API). For export-heavy data the non-UAH share can be large, so cross-currency ABC
+> is rate-sensitive; per-product seasonality is not.
 
 ## Testing
 

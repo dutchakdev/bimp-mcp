@@ -68,6 +68,35 @@ Update multiple items in parallel. Works for create too.
 }
 ```
 
+### bimp_sales_aggregate
+Server-side sales aggregation by product over a period — paginates, enriches, and
+groups **inside the MCP**, returning a compact matrix instead of thousands of raw
+invoices. Use this for ABC analysis, seasonality, and revenue/quantity rankings
+instead of fetching every invoice through the agent.
+
+```json
+{
+  "period": ["2025-07-01T00:00:00.000Z", "2026-06-30T23:59:59.999Z"],
+  "mode": "all"
+}
+```
+
+`mode`: `matrix` (per-product revenue/qty + monthly) · `abc` (adds cumulative-revenue
+A/B/C classes) · `seasonality` (adds seasonal shares + main seasons) · `all` (default).
+Posted documents only. FX is normalised to UAH (static fallback; non-UAH share can be
+large for export-heavy data — interpret cross-currency ABC with care).
+
+### Shrinking large readList pages
+`bimp_fetch_all` accepts `fields: [...]` (project to chosen top-level keys) and
+`light: true` (collapse nested objects to `{uuid,name}`, drop nested objects without
+them). A 100-row `salesInvoice` page otherwise exceeds the response-size limit because
+of bloated nested headers.
+
+```json
+{ "tool": "bimp_salesInvoice_readList", "limit": 100, "light": true,
+  "fields": ["uuid", "date", "sum", "counterparty"] }
+```
+
 ## Extended Nomenclature Tools
 
 For planning/accounting fields and kit (набір) support not in the standard API:
@@ -165,10 +194,24 @@ bimp_fetch_all {
 4. Check BOMs for component requirements
 5. Create production orders for feasible items
 
+### ABC / Seasonality (product analytics)
+Do **not** fetch every invoice through the agent — that is thousands of round-trips
+and tens of MB of context. Use the server-side aggregator:
+1. `bimp_sales_aggregate { period: [from, to], mode: "abc" }` — ABC by cumulative revenue
+2. `bimp_sales_aggregate { period: [historyFrom, to], mode: "seasonality" }` — seasonal shares
+3. `mode: "all"` returns the per-product matrix + ABC + seasonality in one call.
+
+Caveats: FX is normalised to UAH with a static fallback rate (export-heavy data can be
+mostly non-UAH — cross-currency ABC is rate-sensitive; seasonality is not). Returns are
+not netted. For file (CSV/XLSX) outputs, import the same core (`src/sales-aggregate.ts`)
+into an offline script.
+
 ## Tips
 
-- Use `bimp_fetch_all` instead of manual pagination
+- Use `bimp_fetch_all` instead of manual pagination; add `light: true` / `fields` to keep big pages under the size limit
+- For product-level sales analysis, prefer `bimp_sales_aggregate` over enriching invoices one by one
 - Always `enrich: true` for documents with product lines
 - Filter by period with `periodable: [start, end]` in ISO format
 - Counterparties can be both customer (`isCustomer`) and supplier (`isSupplier`)
 - Documents use `EntryStatus: 0` (Draft) / `EntryStatus: 1` (Posted)
+- Set `BIMP_MCP_LOG_FILE` to capture per-call telemetry (latency, bytes) when diagnosing slow workflows
