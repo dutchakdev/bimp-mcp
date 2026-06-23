@@ -264,12 +264,23 @@ lowLevelServer.setRequestHandler(CallToolRequestSchema, async (request) => {
   try {
     // Auth tools
     if (name === "bimp_auth_listCompanies") {
-      const companies = await client.listCompanies();
-      return {
-        content: [
-          { type: "text" as const, text: JSON.stringify(companies, null, 2) },
-        ],
-      };
+      try {
+        const companies = await client.listCompanies();
+        return {
+          content: [
+            { type: "text" as const, text: JSON.stringify(companies, null, 2) },
+          ],
+        };
+      } catch {
+        // Service mode (or listing unavailable): return active-company context
+        // instead of an opaque error so the caller knows which company is active.
+        const ctx = await client.describeCompany();
+        return {
+          content: [
+            { type: "text" as const, text: JSON.stringify(ctx, null, 2) },
+          ],
+        };
+      }
     }
     if (name === "bimp_auth_switchCompany") {
       await client.switchCompany(params.codeOrUuid as string);

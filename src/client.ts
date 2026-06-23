@@ -67,6 +67,7 @@ interface TokenResponse {
 export class BimpClient {
   private config: { baseUrl: string; timeout: number };
   private authProvider: AuthProvider;
+  private readonly mode: "direct" | "service";
 
   constructor(config: BimpClientConfig) {
     this.config = {
@@ -74,6 +75,7 @@ export class BimpClient {
       timeout: config.timeout ?? 30_000,
     };
     this.authProvider = createAuthProvider(config, this.rawFetch.bind(this), this.config.timeout);
+    this.mode = config.authProvider === "service" ? "service" : "direct";
   }
 
   async request(
@@ -111,6 +113,23 @@ export class BimpClient {
 
   async listCompanies(): Promise<unknown> {
     return this.authProvider.listCompanies();
+  }
+
+  async describeCompany(): Promise<{ mode: "direct" | "service"; activeOrganization: string; note: string }> {
+    let activeOrganization = "(unknown)";
+    try {
+      const res = (await this.request("POST", "/org2/salesInvoice/api-readList", {
+        pagination: { offset: 0, count: 1 },
+      })) as { data?: Array<{ organization?: { name?: string } }> };
+      activeOrganization = res.data?.[0]?.organization?.name ?? "(unknown)";
+    } catch {
+      // best effort — describing the company must never throw
+    }
+    const note =
+      this.mode === "service"
+        ? "Service auth mode: the company is fixed by the auth-service token; listing/switching companies is unavailable. activeOrganization is derived from your data."
+        : "Direct auth mode. Use bimp_auth_listCompanies output above for the full list.";
+    return { mode: this.mode, activeOrganization, note };
   }
 
   private async executeRequest(
