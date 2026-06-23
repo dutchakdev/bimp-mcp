@@ -1,4 +1,5 @@
 import nodeFetch from "node-fetch";
+import { logRequest } from "./request-log.js";
 
 function _fetch(url: string | URL, init?: RequestInit): Promise<Response> {
   const fn =
@@ -81,6 +82,7 @@ export class BimpClient {
     params: Record<string, unknown> = {},
     options?: { timeout?: number }
   ): Promise<unknown> {
+    const start = Date.now();
     const token = await this.authProvider.getCompanyAccessToken();
     const result = await this.executeRequest(method, path, params, token, options?.timeout);
 
@@ -88,12 +90,15 @@ export class BimpClient {
       await this.authProvider.handleRejectedToken(token, { path });
       const retryToken = await this.authProvider.getCompanyAccessToken();
       const retry = await this.executeRequest(method, path, params, retryToken, options?.timeout);
+      const finalStatus = retry.status;
+      logRequest(entryFor(method, path, params, finalStatus, start, retry.data));
       if (!retry.ok) {
         throw new Error(`BIMP API error: ${retry.status} on ${method} ${path}`);
       }
       return retry.data;
     }
 
+    logRequest(entryFor(method, path, params, result.status, start, result.data));
     if (!result.ok) {
       throw new Error(`BIMP API error: ${result.status} on ${method} ${path}`);
     }
@@ -185,6 +190,24 @@ export class BimpClient {
       clearTimeout(timer);
     }
   }
+}
+
+function entryFor(
+  method: string,
+  path: string,
+  params: Record<string, unknown>,
+  status: number,
+  start: number,
+  data: unknown
+) {
+  let bytes = 0;
+  try { bytes = JSON.stringify(data).length; } catch { /* ignore */ }
+  return {
+    ts: new Date(start).toISOString(),
+    method, path,
+    params: JSON.stringify(params).slice(0, 300),
+    status, latencyMs: Date.now() - start, bytes,
+  };
 }
 
 class DirectAuthProvider implements AuthProvider {
