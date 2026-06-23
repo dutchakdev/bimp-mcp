@@ -13,6 +13,7 @@ import { BimpClient, type BimpClientConfig } from "./client.js";
 import { generateTools, type ToolDefinition } from "./tool-generator.js";
 import { createUtilityTools } from "./utilities.js";
 import { createNomenclaturesTools } from "./nomenclatures-extended.js";
+import { createSalesAggregateTool } from "./sales-aggregate-tool.js";
 import { PROMPT_TEXTS } from "./prompts.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -121,7 +122,7 @@ for (const tool of generatedTools) {
   entityActions.get(entity)!.push(action);
 }
 
-const utilityTools = createUtilityTools(client, toolMap);
+const utilityTools = [...createUtilityTools(client, toolMap), createSalesAggregateTool(client)];
 const nomenclaturesTools = createNomenclaturesTools(client);
 
 const server = new McpServer(
