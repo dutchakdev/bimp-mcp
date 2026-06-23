@@ -105,4 +105,25 @@ describe("computeSeasonality", () => {
     ]);
     expect(row.nonSeasonal).toBe(true);
   });
+
+  it("averages a month-slot across the distinct years it appears", () => {
+    // June in two years (100, 300) -> slot mean 200; January in one year -> 200.
+    // Equal slot means => summer and winter shares are equal. This only holds if
+    // the slot is divided by the count of distinct YEARS (2 for June), not by the
+    // number of observed months.
+    const agg = {
+      productUuid: "p",
+      productName: "Seasonal",
+      byMonth: {
+        "2024-06": { rev: 100, qty: 1 },
+        "2025-06": { rev: 300, qty: 1 },
+        "2025-01": { rev: 200, qty: 1 },
+      },
+      totalRev: 600,
+      totalQty: 3,
+    };
+    const [row] = computeSeasonality([agg]);
+    expect(row.shares.summer).toBeCloseTo(0.5, 5);
+    expect(row.shares.winter).toBeCloseTo(0.5, 5);
+  });
 });
