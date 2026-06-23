@@ -120,6 +120,41 @@ function matchesClientFilters(
   return true;
 }
 
+/**
+ * Project items to reduce payload size.
+ * - `fields`: keep only these top-level keys.
+ * - `light`: collapse nested objects to {uuid,name}; drop nested objects that
+ *   have neither uuid nor name (e.g. measurements). Arrays and scalars pass through.
+ * Returns items unchanged when neither is given.
+ */
+export function project(
+  items: Array<Record<string, unknown>>,
+  fields?: string[],
+  light?: boolean
+): Array<Record<string, unknown>> {
+  if ((!fields || fields.length === 0) && !light) return items;
+  return items.map((item) => {
+    const picked: Record<string, unknown> =
+      fields && fields.length > 0
+        ? Object.fromEntries(fields.filter((f) => f in item).map((f) => [f, item[f]]))
+        : { ...item };
+    if (!light) return picked;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(picked)) {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        const o = v as Record<string, unknown>;
+        if ("uuid" in o || "name" in o) {
+          out[k] = { uuid: o.uuid, name: o.name };
+        }
+        // else: drop nested object without uuid/name
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  });
+}
+
 function createFetchAllTool(
   client: BimpClient,
   toolMap: Map<string, ToolDefinition>
@@ -135,7 +170,8 @@ function createFetchAllTool(
       "Other filter keys (nameContains, periodable, etc.) are passed through to the API as-is.\n\n" +
       "IMPORTANT: Always set limit (recommended: 50 with enrich, 200 without) to avoid response truncation. " +
       "Use skip to paginate through results: first call skip=0 limit=50, then skip=50 limit=50, etc. " +
-      "If the response contains _truncated, use skip and limit to get remaining items.",
+      "If the response contains _truncated, use skip and limit to get remaining items. " +
+      "Use fields=[...] and/or light=true to shrink large pages (projection + nested-object collapse).",
     inputSchema: {
       type: "object",
       properties: {
@@ -159,6 +195,15 @@ function createFetchAllTool(
           type: "object",
           description: "Filter parameters. Known client-side keys (article, articleContains, name, nameContains, isKit) are applied locally after pagination. All others are passed to the API.",
         },
+        fields: {
+          type: "array",
+          items: { type: "string" },
+          description: "Project each returned item to only these top-level keys (reduces payload).",
+        },
+        light: {
+          type: "boolean",
+          description: "Collapse nested objects to {uuid,name} and drop nested objects without them, so larger pages fit under the response-size limit.",
+        },
       },
       required: ["tool"],
     },
@@ -167,6 +212,8 @@ function createFetchAllTool(
       const skip = (params.skip as number) ?? 0;
       const limit = params.limit as number | undefined;
       const enrich = params.enrich as boolean | undefined;
+      const fields = params.fields as string[] | undefined;
+      const light = params.light as boolean | undefined;
       const rawFilters = (params.filters ?? {}) as Record<string, unknown>;
       const { serverFilters, clientFilters } = splitFilters(rawFilters);
       const hasClientFilters = Object.keys(clientFilters).length > 0;
@@ -324,7 +371,7 @@ function createFetchAllTool(
         );
 
         return {
-          items: enrichedItems,
+          items: project(enrichedItems as Array<Record<string, unknown>>, fields, light),
           count: enrichedItems.length,
           skip,
           hasMore: totalFetched > skip + enrichedItems.length,
@@ -332,7 +379,7 @@ function createFetchAllTool(
       }
 
       return {
-        items: allItems,
+        items: project(allItems, fields, light),
         count: allItems.length,
         skip,
         hasMore: totalFetched > skip + allItems.length,
