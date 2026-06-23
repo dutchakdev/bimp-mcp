@@ -29,7 +29,7 @@
 - **5 utility tools** for bulk operations & analytics: `bimp_fetch_all` (with `fields`/`light` projection), `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle`, `bimp_sales_aggregate`
 - **6 MCP prompts** with ERP domain context, workflow guides, and data analysis patterns
 - **Auto-authentication** — direct login or service auth broker, transparent token refresh on 401
-- **Optional JSONL telemetry** — set `BIMP_MCP_LOG_FILE` to record every API call (latency, bytes, status)
+- **Optional JSONL telemetry (off by default)** — opt in by setting `BIMP_MCP_LOG_FILE` to record every API call (latency, bytes, status)
 
 ## Quick Start
 
@@ -133,10 +133,11 @@ Generated from `bimp-api.json` at startup. Naming: `bimp_{entity}_{action}`.
 
 ## Telemetry
 
-Set `BIMP_MCP_LOG_FILE` to record every BIMP API call as JSON Lines — one object
-per request with `ts`, `method`, `path`, `params` (truncated), `status`,
-`latencyMs`, and `bytes`. Auth credentials never pass through this path, so they
-are not logged. Telemetry is a no-op when the variable is unset and never throws.
+**Telemetry is disabled by default.** Opt in by setting `BIMP_MCP_LOG_FILE`; the
+server then records every BIMP API call as JSON Lines — one object per request with
+`ts`, `method`, `path`, `params` (truncated), `status`, `latencyMs`, and `bytes`.
+Auth credentials never pass through this path, so they are not logged. When the
+variable is unset, logging is a no-op (nothing is written) and never throws.
 
 ```env
 BIMP_MCP_LOG_FILE=logs/session.jsonl

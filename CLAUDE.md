@@ -21,7 +21,7 @@ npm run test:watch          # Unit tests in watch mode
 
 - **`bimp-api.json`** — OpenAPI 3.1 spec. Source of truth for tool generation. To add a new API endpoint, edit this file and restart the server.
 - **`src/client.ts`** — HTTP client with auto-login (env vars), token refresh on 401, and company switching. All API requests go through `BimpClient.request()`, which also emits telemetry (`logRequest`) and exposes `describeCompany()` for service-mode company context.
-- **`src/request-log.ts`** — Optional JSONL telemetry. `logRequest` appends one line per call when `BIMP_MCP_LOG_FILE` is set (no-op otherwise, never throws); `summarize`/`summarizeFile` roll up per-endpoint calls/latency/bytes.
+- **`src/request-log.ts`** — Optional JSONL telemetry, **off by default**. `logRequest` appends one line per call only when `BIMP_MCP_LOG_FILE` is set (no-op otherwise, never throws); `summarize`/`summarizeFile` roll up per-endpoint calls/latency/bytes.
 - **`src/tool-generator.ts`** — Parses OpenAPI spec at startup, generates MCP tool definitions. Path `/org2/{entity}/api-{action}` becomes tool `bimp_{entity}_{action}`.
 - **`src/utilities.ts`** — Utility tools: `bimp_fetch_all` (auto-pagination + enrich, plus `fields`/`light` projection via the exported `project()` helper), `bimp_batch_read` (parallel detail reads), `bimp_bulk_update` (mass updates), `bimp_nomenclature_findByArticle`.
 - **`src/sales-aggregate.ts`** — Pure analytics core (no I/O): FX normalization, product×month aggregation, ABC classification (cumulative-before-item Pareto), seasonality. Shared by the MCP tool (and any offline analytics script).
