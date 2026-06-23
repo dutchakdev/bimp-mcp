@@ -56,3 +56,74 @@ export function classifyAbc(aggs: ProductAgg[]): AbcRow[] {
     };
   });
 }
+
+export type Season = "winter" | "spring" | "summer" | "autumn";
+
+export function monthToSeason(month: number): Season {
+  if (month === 12 || month === 1 || month === 2) return "winter";
+  if (month >= 3 && month <= 5) return "spring";
+  if (month >= 6 && month <= 8) return "summer";
+  return "autumn";
+}
+
+export type SeasonalRow = {
+  productUuid: string;
+  productName: string;
+  shares: Record<Season, number>;
+  mainSeasons: Season[];
+  nonSeasonal: boolean;
+  confidence: "ok" | "low";
+};
+
+export function computeSeasonality(
+  aggs: ProductAgg[],
+  opts: { threshold?: number; minMonths?: number } = {}
+): SeasonalRow[] {
+  const threshold = opts.threshold ?? 0.325;
+  const minMonths = opts.minMonths ?? 6;
+
+  return aggs.map((a) => {
+    // mean revenue per calendar-month-slot (1..12), averaged across years it appears
+    const slotSum = new Array(13).fill(0);
+    const slotYears = new Array(13).fill(0).map(() => new Set<string>());
+    for (const [mk, cell] of Object.entries(a.byMonth)) {
+      const [y, m] = mk.split("-");
+      const mi = Number(m);
+      slotSum[mi] += cell.rev;
+      slotYears[mi].add(y);
+    }
+    const slotMean = new Array(13).fill(0);
+    let observedMonths = 0;
+    for (let mi = 1; mi <= 12; mi++) {
+      const years = slotYears[mi].size;
+      if (years > 0) {
+        slotMean[mi] = slotSum[mi] / years;
+        observedMonths++;
+      }
+    }
+    const seasonRev: Record<Season, number> = { winter: 0, spring: 0, summer: 0, autumn: 0 };
+    for (let mi = 1; mi <= 12; mi++) {
+      seasonRev[monthToSeason(mi)] += slotMean[mi];
+    }
+    const grand =
+      seasonRev.winter + seasonRev.spring + seasonRev.summer + seasonRev.autumn || 1;
+    const shares: Record<Season, number> = {
+      winter: seasonRev.winter / grand,
+      spring: seasonRev.spring / grand,
+      summer: seasonRev.summer / grand,
+      autumn: seasonRev.autumn / grand,
+    };
+    const mainSeasons = (Object.keys(shares) as Season[]).filter((s) => shares[s] >= threshold);
+    const nonSeasonal = mainSeasons.length === 0 || mainSeasons.length === 4;
+    const confidence: "ok" | "low" =
+      observedMonths < minMonths || a.totalRev === 0 ? "low" : "ok";
+    return {
+      productUuid: a.productUuid,
+      productName: a.productName,
+      shares,
+      mainSeasons,
+      nonSeasonal,
+      confidence,
+    };
+  });
+}

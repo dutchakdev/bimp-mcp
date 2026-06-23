@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { toUah, monthKey, aggregate, classifyAbc, type SaleLine } from "../../src/sales-aggregate.js";
+import { toUah, monthKey, aggregate, classifyAbc, monthToSeason, computeSeasonality, type SaleLine } from "../../src/sales-aggregate.js";
 
 const rates = { UAH: 1, USD: 40 };
 
@@ -44,5 +44,48 @@ describe("classifyAbc", () => {
     const rows = classifyAbc(aggs);
     expect(rows.map((r) => r.abc)).toEqual(["A", "B", "C"]);
     expect(rows[0].cumShare).toBeCloseTo(0.8, 5);
+  });
+});
+
+describe("monthToSeason", () => {
+  it("maps months to meteorological seasons", () => {
+    expect(monthToSeason(1)).toBe("winter");
+    expect(monthToSeason(4)).toBe("spring");
+    expect(monthToSeason(7)).toBe("summer");
+    expect(monthToSeason(10)).toBe("autumn");
+    expect(monthToSeason(12)).toBe("winter");
+  });
+});
+
+describe("computeSeasonality", () => {
+  it("flags a strong single-season product", () => {
+    const agg = {
+      productUuid: "p",
+      productName: "Sunscreen",
+      byMonth: {
+        "2025-06": { rev: 100, qty: 1 },
+        "2025-07": { rev: 100, qty: 1 },
+        "2025-08": { rev: 100, qty: 1 },
+        "2025-01": { rev: 10, qty: 1 },
+        "2025-03": { rev: 10, qty: 1 },
+        "2025-10": { rev: 10, qty: 1 },
+      },
+      totalRev: 330,
+      totalQty: 6,
+    };
+    const [row] = computeSeasonality([agg]);
+    expect(row.mainSeasons).toContain("summer");
+    expect(row.nonSeasonal).toBe(false);
+    expect(row.confidence).toBe("ok");
+  });
+
+  it("marks an evenly-sold product non-seasonal", () => {
+    const byMonth: Record<string, { rev: number; qty: number }> = {};
+    for (let m = 1; m <= 12; m++)
+      byMonth[`2025-${String(m).padStart(2, "0")}`] = { rev: 100, qty: 1 };
+    const [row] = computeSeasonality([
+      { productUuid: "p", productName: "Base", byMonth, totalRev: 1200, totalQty: 12 },
+    ]);
+    expect(row.nonSeasonal).toBe(true);
   });
 });
