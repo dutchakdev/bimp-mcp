@@ -14,6 +14,47 @@ export interface UtilityTool {
 }
 
 const PAGE_SIZE = 100;
+const DEFAULT_DETAIL_LIMIT = 25;
+
+interface PriceSyncListInput {
+  uuid: string;
+  name?: string;
+}
+
+interface PriceSyncItemInput {
+  article?: string;
+  sku?: string;
+  nomenclatureUuid?: string;
+  name?: string;
+  sourceRow?: number;
+  prices: Record<string, number>;
+}
+
+interface PriceRecord {
+  nomenclatureUuid: string;
+  prices: Array<{ amount: number; date: string; currency: string }>;
+}
+
+interface PriceOperation {
+  action: "create" | "update" | "skip";
+  reason: string;
+  priceListName: string;
+  priceListUuid: string;
+  nomenclatureUuid: string;
+  amount: number;
+  date: string;
+  article?: string;
+  sku?: string;
+  sourceRow?: number;
+  existingAmount?: number;
+  existingDate?: string;
+}
+
+interface ResolvedPriceSyncItem {
+  source: PriceSyncItemInput;
+  nomenclature: Record<string, unknown>;
+  matchMethod: "uuid" | "article" | "normalizedArticle" | "sku";
+}
 
 /**
  * Derive the "read" tool name from a "readList" tool name.
@@ -22,6 +63,33 @@ const PAGE_SIZE = 100;
  */
 function deriveReadToolName(listToolName: string): string {
   return listToolName.replace(/_readList(?:_cursor)?$/, "_read");
+}
+
+function normalizeMatchKey(value: string): string {
+  return value.replace(/[^a-z0-9]/gi, "").toLowerCase();
+}
+
+function roundMoney(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+function sameMoney(a: number | undefined, b: number): boolean {
+  return typeof a === "number" && Math.abs(roundMoney(a) - roundMoney(b)) < 0.005;
+}
+
+function indexByKey(
+  items: Array<Record<string, unknown>>,
+  keyFn: (item: Record<string, unknown>) => string
+): Map<string, Array<Record<string, unknown>>> {
+  const index = new Map<string, Array<Record<string, unknown>>>();
+  for (const item of items) {
+    const key = keyFn(item);
+    if (!key) continue;
+    const bucket = index.get(key) ?? [];
+    bucket.push(item);
+    index.set(key, bucket);
+  }
+  return index;
 }
 
 /**
@@ -498,6 +566,344 @@ function createBulkUpdateTool(
   };
 }
 
+function createPriceListSyncPricesTool(
+  client: BimpClient,
+  toolMap: Map<string, ToolDefinition>
+): UtilityTool {
+  return {
+    name: "bimp_priceList_syncPrices",
+    description:
+      "Bulk dry-run/apply sync for price-list item prices with compact output. " +
+      "Fetches nomenclature once, matches items by uuid/article/normalized article/sku, " +
+      "reads existing price maps, then creates or updates only missing/different prices.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        priceLists: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              uuid: { type: "string" },
+              name: {
+                type: "string",
+                description:
+                  "Optional display name. Item prices may be keyed by this name or by uuid.",
+              },
+            },
+            required: ["uuid"],
+          },
+        },
+        items: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              nomenclatureUuid: { type: "string" },
+              article: { type: "string" },
+              sku: { type: "string" },
+              name: { type: "string" },
+              sourceRow: { type: "number" },
+              prices: {
+                type: "object",
+                additionalProperties: { type: "number" },
+                description:
+                  "Map of price list name or uuid to amount.",
+              },
+            },
+            required: ["prices"],
+          },
+        },
+        effectiveDate: {
+          type: "string",
+          description:
+            "Price effective date used for create/update, in ISO 8601 format.",
+        },
+        apply: {
+          type: "boolean",
+          description: "When false, only returns the dry-run plan. Default false.",
+        },
+        concurrency: {
+          type: "number",
+          description: "Parallel write requests when apply=true. Default 8.",
+        },
+        detailLimit: {
+          type: "number",
+          description: "Maximum unmatched/duplicate/error/sample details returned. Default 25.",
+        },
+      },
+      required: ["priceLists", "items", "effectiveDate"],
+    },
+    handler: async (params: Record<string, unknown>) => {
+      const priceLists = params.priceLists as PriceSyncListInput[];
+      const items = params.items as PriceSyncItemInput[];
+      const effectiveDate = String(params.effectiveDate ?? "").trim();
+      const apply = (params.apply as boolean | undefined) ?? false;
+      const concurrency = (params.concurrency as number | undefined) ?? 8;
+      const detailLimit = (params.detailLimit as number | undefined) ?? DEFAULT_DETAIL_LIMIT;
+
+      if (!Array.isArray(priceLists) || priceLists.length === 0) {
+        throw new Error("priceLists must be a non-empty array");
+      }
+      if (!Array.isArray(items) || items.length === 0) {
+        throw new Error("items must be a non-empty array");
+      }
+      if (!effectiveDate) {
+        throw new Error("effectiveDate is required");
+      }
+
+      const nomenclatureListTool = toolMap.get("bimp_nomenclature_readList");
+      const readPriceTool = toolMap.get("bimp_priceList_readPrice");
+      const createPriceTool = toolMap.get("bimp_priceList_createPrice");
+      const updatePriceTool = toolMap.get("bimp_priceList_updatePrice");
+      if (!nomenclatureListTool || !readPriceTool || !createPriceTool || !updatePriceTool) {
+        throw new Error("Required nomenclature/priceList tools are not available");
+      }
+
+      const nomenclature: Array<Record<string, unknown>> = [];
+      for (let offset = 0; ; offset += PAGE_SIZE) {
+        const response = (await client.request(
+          nomenclatureListTool.metadata.method,
+          nomenclatureListTool.metadata.path,
+          { pagination: { offset, count: PAGE_SIZE } }
+        )) as { success: boolean; data: Array<Record<string, unknown>> };
+
+        const page = response.data ?? [];
+        nomenclature.push(...page);
+        if (page.length < PAGE_SIZE) break;
+      }
+
+      const byUuid = new Map(
+        nomenclature
+          .filter((item) => typeof item.uuid === "string")
+          .map((item) => [item.uuid as string, item])
+      );
+      const byArticle = indexByKey(nomenclature, (item) => String(item.article ?? "").trim());
+      const byNormalizedArticle = indexByKey(nomenclature, (item) =>
+        normalizeMatchKey(String(item.article ?? ""))
+      );
+      const bySku = indexByKey(nomenclature, (item) => String(item.sku ?? "").trim());
+
+      const matched: ResolvedPriceSyncItem[] = [];
+      const unmatched: PriceSyncItemInput[] = [];
+      const duplicateMatches: Array<{
+        source: PriceSyncItemInput;
+        matches: Array<Record<string, unknown>>;
+      }> = [];
+
+      for (const item of items) {
+        if (item.nomenclatureUuid) {
+          const nomenclatureItem = byUuid.get(item.nomenclatureUuid);
+          if (nomenclatureItem) {
+            matched.push({ source: item, nomenclature: nomenclatureItem, matchMethod: "uuid" });
+          } else {
+            unmatched.push(item);
+          }
+          continue;
+        }
+
+        const article = String(item.article ?? "").trim();
+        const exactMatches = article ? byArticle.get(article) ?? [] : [];
+        const normalizedMatches = article
+          ? byNormalizedArticle.get(normalizeMatchKey(article)) ?? []
+          : [];
+        const skuMatches = item.sku ? bySku.get(String(item.sku).trim()) ?? [] : [];
+        const matches =
+          exactMatches.length > 0
+            ? exactMatches
+            : normalizedMatches.length > 0
+              ? normalizedMatches
+              : skuMatches;
+        const matchMethod =
+          exactMatches.length > 0
+            ? "article"
+            : normalizedMatches.length > 0
+              ? "normalizedArticle"
+              : "sku";
+
+        if (matches.length === 0) {
+          unmatched.push(item);
+        } else if (matches.length > 1) {
+          duplicateMatches.push({ source: item, matches });
+        } else {
+          matched.push({ source: item, nomenclature: matches[0], matchMethod });
+        }
+      }
+
+      const existingByList = new Map<string, Map<string, PriceRecord>>();
+      const existingSummary: Record<string, { total: number; withPrices: number }> = {};
+      for (const priceList of priceLists) {
+        const response = (await client.request(
+          readPriceTool.metadata.method,
+          readPriceTool.metadata.path,
+          { priceListUuid: priceList.uuid }
+        )) as { success: boolean; data: PriceRecord[] };
+
+        const priceMap = new Map(
+          (response.data ?? []).map((record) => [record.nomenclatureUuid, record])
+        );
+        existingByList.set(priceList.uuid, priceMap);
+        existingSummary[priceList.name ?? priceList.uuid] = {
+          total: priceMap.size,
+          withPrices: [...priceMap.values()].filter((record) => record.prices.length > 0).length,
+        };
+      }
+
+      const operations: PriceOperation[] = [];
+      const missingPrices: Array<{ source: PriceSyncItemInput; priceList: PriceSyncListInput }> = [];
+
+      for (const item of matched) {
+        const nomenclatureUuid = String(item.nomenclature.uuid ?? "");
+        for (const priceList of priceLists) {
+          const priceKey = priceList.name && priceList.name in item.source.prices
+            ? priceList.name
+            : priceList.uuid;
+          const rawAmount = item.source.prices[priceKey];
+          const amount = typeof rawAmount === "number" ? roundMoney(rawAmount) : Number.NaN;
+          if (!Number.isFinite(amount)) {
+            missingPrices.push({ source: item.source, priceList });
+            continue;
+          }
+
+          const existing = existingByList.get(priceList.uuid)?.get(nomenclatureUuid);
+          const prices = [...(existing?.prices ?? [])].sort((a, b) =>
+            Date.parse(a.date) - Date.parse(b.date)
+          );
+          const exactDate = prices.find((price) => price.date === effectiveDate);
+          const latest = prices.at(-1);
+          const baseOperation = {
+            priceListName: priceList.name ?? priceList.uuid,
+            priceListUuid: priceList.uuid,
+            nomenclatureUuid,
+            amount,
+            article: item.source.article,
+            sku: item.source.sku,
+            sourceRow: item.source.sourceRow,
+          };
+
+          if (exactDate) {
+            operations.push({
+              ...baseOperation,
+              action: sameMoney(exactDate.amount, amount) ? "skip" : "update",
+              reason: sameMoney(exactDate.amount, amount)
+                ? "same_amount_same_date"
+                : "different_amount_same_date",
+              date: exactDate.date,
+              existingAmount: exactDate.amount,
+              existingDate: exactDate.date,
+            });
+          } else if (latest && sameMoney(latest.amount, amount)) {
+            operations.push({
+              ...baseOperation,
+              action: "skip",
+              reason: "same_amount_latest_date",
+              date: latest.date,
+              existingAmount: latest.amount,
+              existingDate: latest.date,
+            });
+          } else {
+            operations.push({
+              ...baseOperation,
+              action: "create",
+              reason: latest ? "different_amount_no_effective_date" : "missing_price",
+              date: effectiveDate,
+              existingAmount: latest?.amount,
+              existingDate: latest?.date,
+            });
+          }
+        }
+      }
+
+      const operationCounts: Record<string, Record<PriceOperation["action"], number>> = {};
+      for (const priceList of priceLists) {
+        operationCounts[priceList.name ?? priceList.uuid] = { create: 0, update: 0, skip: 0 };
+      }
+      for (const operation of operations) {
+        operationCounts[operation.priceListName][operation.action] += 1;
+      }
+
+      const matchMethodCounts = matched.reduce<Record<string, number>>((acc, item) => {
+        acc[item.matchMethod] = (acc[item.matchMethod] ?? 0) + 1;
+        return acc;
+      }, {});
+
+      const writeOps = operations.filter((operation) => operation.action !== "skip");
+      let successfulWrites = 0;
+      const errors: Array<{ operation: PriceOperation; error: string }> = [];
+
+      if (apply && duplicateMatches.length === 0 && missingPrices.length === 0) {
+        const tasks = writeOps.map((operation) => async () => {
+          const toolDef = operation.action === "create" ? createPriceTool : updatePriceTool;
+          await client.request(toolDef.metadata.method, toolDef.metadata.path, {
+            nomenclatureUuid: operation.nomenclatureUuid,
+            priceListUuid: operation.priceListUuid,
+            amount: operation.amount,
+            date: operation.date,
+          });
+          return operation;
+        });
+
+        const results = await runInBatches(tasks, concurrency);
+        for (let i = 0; i < results.length; i++) {
+          const result = results[i];
+          if (result.status === "fulfilled") {
+            successfulWrites++;
+          } else {
+            errors.push({
+              operation: writeOps[i],
+              error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+            });
+          }
+        }
+      }
+
+      const compactSource = (item: PriceSyncItemInput) => ({
+        article: item.article,
+        sku: item.sku,
+        nomenclatureUuid: item.nomenclatureUuid,
+        name: item.name,
+        sourceRow: item.sourceRow,
+      });
+
+      return {
+        mode: apply ? "apply" : "dry-run",
+        effectiveDate,
+        sourceItems: items.length,
+        nomenclatureFetched: nomenclature.length,
+        matched: matched.length,
+        unmatched: unmatched.length,
+        duplicateMatches: duplicateMatches.length,
+        missingPrices: missingPrices.length,
+        matchMethodCounts,
+        existingSummary,
+        operationCounts,
+        requestedWrites: apply ? writeOps.length : 0,
+        successfulWrites,
+        failedWrites: errors.length,
+        plannedWrites: writeOps.length,
+        samples: {
+          unmatched: unmatched.slice(0, detailLimit).map(compactSource),
+          duplicateMatches: duplicateMatches.slice(0, detailLimit).map((item) => ({
+            source: compactSource(item.source),
+            matches: item.matches.slice(0, 5).map((match) => ({
+              uuid: match.uuid,
+              article: match.article,
+              sku: match.sku,
+              name: match.name,
+            })),
+          })),
+          missingPrices: missingPrices.slice(0, detailLimit).map((item) => ({
+            source: compactSource(item.source),
+            priceList: item.priceList.name ?? item.priceList.uuid,
+          })),
+          plannedWrites: writeOps.slice(0, detailLimit),
+          errors: errors.slice(0, detailLimit),
+        },
+      };
+    },
+  };
+}
+
 function createFindByArticleTool(
   client: BimpClient,
   toolMap: Map<string, ToolDefinition>
@@ -576,6 +982,7 @@ export function createUtilityTools(
     createFetchAllTool(client, toolMap),
     createBatchReadTool(client, toolMap),
     createBulkUpdateTool(client, toolMap),
+    createPriceListSyncPricesTool(client, toolMap),
     createFindByArticleTool(client, toolMap),
   ];
 }

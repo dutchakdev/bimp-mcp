@@ -126,7 +126,7 @@ const utilityTools = [...createUtilityTools(client, toolMap), createSalesAggrega
 const nomenclaturesTools = createNomenclaturesTools(client);
 
 const server = new McpServer(
-  { name: "bimp-mcp", version: "0.5.1" },
+  { name: "bimp-mcp", version: "0.6.0" },
   { capabilities: { logging: {} } }
 );
 
