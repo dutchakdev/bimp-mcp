@@ -37,6 +37,34 @@ function cap(text: string): string {
   return clean.length <= MAX_DESCRIPTION ? clean : clean.slice(0, MAX_DESCRIPTION - 3) + "...";
 }
 
+/**
+ * Flatten `allOf` (recursively) into one schema: properties and required are
+ * unioned; type, description, items and enum come from the first part that
+ * has them unless the schema sets them itself.
+ */
+function mergeAllOf(schema: Obj): Obj {
+  if (!Array.isArray(schema.allOf)) return schema;
+  const { allOf, ...merged } = schema;
+  let props: Obj = isObj(merged.properties) ? { ...merged.properties } : {};
+  const required = new Set(
+    Array.isArray(merged.required) ? merged.required.filter((r): r is string => typeof r === "string") : []
+  );
+  for (const raw of allOf as unknown[]) {
+    if (!isObj(raw)) continue;
+    const part = mergeAllOf(raw);
+    if (isObj(part.properties)) props = { ...props, ...part.properties };
+    if (Array.isArray(part.required)) {
+      for (const r of part.required) if (typeof r === "string") required.add(r);
+    }
+    for (const key of ["type", "description", "items", "enum"] as const) {
+      if (merged[key] === undefined && part[key] !== undefined) merged[key] = part[key];
+    }
+  }
+  if (Object.keys(props).length > 0) merged.properties = props;
+  if (required.size > 0) merged.required = [...required];
+  return merged;
+}
+
 /** Non-null alternatives of an unflattened anyOf/oneOf, if any. */
 function variants(schema: Obj): Obj[] {
   const alts = (schema.anyOf ?? schema.oneOf) as unknown;
@@ -46,10 +74,11 @@ function variants(schema: Obj): Obj[] {
 
 /** Properties and item schema of `schema`, looking one level into anyOf when needed. */
 function shapeOf(schema: Obj): { props?: Obj; itemSchema?: Obj } {
-  const sources = [schema, ...variants(schema)];
+  const sources = [schema, ...variants(schema)].map(mergeAllOf);
   for (const s of sources) {
     if (isObj(s.properties)) return { props: s.properties };
-    if (isObj(s.items) && isObj(s.items.properties)) return { props: s.items.properties, itemSchema: s.items };
+    const items = isObj(s.items) ? mergeAllOf(s.items) : undefined;
+    if (items && isObj(items.properties)) return { props: items.properties, itemSchema: items };
   }
   return {};
 }
@@ -71,10 +100,13 @@ function typeOf(schema: Obj): string {
 
 function describeParams(properties: Obj, required: string[], depth: number): ParamDoc[] {
   return Object.entries(properties).map(([name, raw]) => {
-    const schema = isObj(raw) ? raw : {};
+    const schema = mergeAllOf(isObj(raw) ? raw : {});
     const doc: ParamDoc = { name, type: typeOf(schema), required: required.includes(name) };
-    if (Array.isArray(schema.enum)) {
-      doc.enum = schema.enum.filter((v): v is string | number => typeof v === "string" || typeof v === "number");
+    // array<enum> params (e.g. counterparty_readList.types) carry the enum on items.
+    const items = isObj(schema.items) ? mergeAllOf(schema.items) : undefined;
+    const values = Array.isArray(schema.enum) ? schema.enum : Array.isArray(items?.enum) ? items.enum : undefined;
+    if (values) {
+      doc.enum = values.filter((v): v is string | number => typeof v === "string" || typeof v === "number");
     }
     if (typeof schema.description === "string") {
       const d = cap(schema.description);

@@ -201,6 +201,31 @@ describe("bimp_fetch_all list shapes", () => {
     });
   });
 
+  describe("single-object responses (M7)", () => {
+    it("none branch: a single object is a clear error, not a spread TypeError", async () => {
+      request.mockResolvedValue({ success: true, data: { uuid: "x", name: "one" } });
+      const err = (await fetchAll.handler({ tool: noneTool.name }).catch((e: unknown) => e)) as Error;
+      expect(err).toBeInstanceOf(Error);
+      expect(err.message).toBe(
+        "bimp_currency_readList did not return a list, so bimp_fetch_all cannot paginate it. Call it with bimp_api instead."
+      );
+    });
+
+    it("page branch: a single object is a clear error", async () => {
+      request.mockResolvedValue({ success: true, data: { uuid: "x" } });
+      await expect(fetchAll.handler({ tool: pageTool.name })).rejects.toThrow(/did not return a list/);
+    });
+
+    it("page and none branches read data.items lists and empty data", async () => {
+      request.mockResolvedValueOnce({ data: { items: mk(3) } });
+      const page = (await fetchAll.handler({ tool: pageTool.name })) as { items: unknown[] };
+      expect(page.items).toHaveLength(3);
+      request.mockResolvedValueOnce({ success: true });
+      const none = (await fetchAll.handler({ tool: noneTool.name })) as { items: unknown[] };
+      expect(none.items).toEqual([]);
+    });
+  });
+
   it("required body fields flow through filters", async () => {
     request.mockResolvedValue({ data: mk(5) });
     await fetchAll.handler({

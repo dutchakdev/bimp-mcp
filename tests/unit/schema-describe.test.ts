@@ -115,6 +115,63 @@ describe("describeOperation", () => {
     expect(d.params[0].children![0].type).toBe("array<object>");
   });
 
+  it("merges nested allOf when describing a param (M6)", () => {
+    const d = describeOperation(
+      tool({
+        name: "bimp_integrationSettings_create",
+        inputSchema: {
+          type: "object",
+          properties: {
+            organizationForPrint: {
+              type: "object",
+              allOf: [
+                {
+                  type: "object",
+                  properties: { uuid: { type: "string" }, name: { type: "string" } },
+                  required: ["uuid", "name"],
+                },
+                {
+                  allOf: [
+                    { type: "object", properties: { isVatPayer: { type: "boolean" } }, required: ["isVatPayer"] },
+                  ],
+                },
+              ],
+            },
+          },
+          required: ["organizationForPrint"],
+        },
+      })
+    );
+    const org = d.params.find((p) => p.name === "organizationForPrint")!;
+    expect(org).toMatchObject({ type: "object", required: true });
+    expect(org.children).toEqual([
+      { name: "uuid", type: "string", required: true },
+      { name: "name", type: "string", required: true },
+      { name: "isVatPayer", type: "boolean", required: true },
+    ]);
+  });
+
+  it("falls back to items.enum for array params (M6)", () => {
+    const d = describeOperation(
+      tool({
+        name: "bimp_counterparty_readList",
+        inputSchema: {
+          type: "object",
+          properties: {
+            types: {
+              type: "array",
+              items: { type: "string", enum: ["isCustomer", "isSupplier", "isSoleProprietor"] },
+            },
+          },
+        },
+      })
+    );
+    expect(d.params.find((p) => p.name === "types")).toMatchObject({
+      type: "array<string>",
+      enum: ["isCustomer", "isSupplier", "isSoleProprietor"],
+    });
+  });
+
   it("response lists data fields", () => {
     const d = describeOperation(turnovers);
     expect(d.response).toEqual(expect.arrayContaining(["warehouse.name", "quantity.sale"]));

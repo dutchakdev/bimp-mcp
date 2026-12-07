@@ -355,6 +355,20 @@ async function fetchCursorPages(
   }
 }
 
+/**
+ * List items of a page/none response via getListItems. Missing data is an
+ * empty list; a single object (or any other non-list) is a clear error.
+ */
+function listItemsOf(toolName: string, response: unknown): Row[] {
+  const located = getListItems(response);
+  if (located) return located.items as Row[];
+  const data = (response as { data?: unknown } | null)?.data;
+  if (data === undefined || data === null) return [];
+  throw new Error(
+    `${toolName} did not return a list, so bimp_fetch_all cannot paginate it. Call it with bimp_api instead.`
+  );
+}
+
 /** Read utilities run under readOnlyHint, so they must never reach a write op. */
 export function assertReadOp(toolName: string, toolDef: ToolDefinition): void {
   if (toolDef.metadata.access !== "read") {
@@ -469,15 +483,15 @@ function createFetchAllTool(
             pageSize: PAGE_SIZE,
           };
 
-          const response = (await client.request(
+          const response = await client.request(
             toolDef.metadata.method,
             toolDef.metadata.path,
             requestParams,
             { retry: true }
-          )) as { success: boolean; data: unknown[] };
+          );
 
-          const items = response.data ?? [];
-          allItems.push(...(items as Array<Record<string, unknown>>));
+          const items = listItemsOf(toolName, response);
+          allItems.push(...items);
 
           if (fetchLimit && allItems.length >= fetchLimit) {
             allItems = allItems.slice(0, fetchLimit);
@@ -497,15 +511,14 @@ function createFetchAllTool(
         // paginationType === "none" — single request
         const requestParams: Record<string, unknown> = { ...serverFilters };
 
-        const response = (await client.request(
+        const response = await client.request(
           toolDef.metadata.method,
           toolDef.metadata.path,
           requestParams,
           { retry: true }
-        )) as { success: boolean; data: unknown[] };
+        );
 
-        const items = response.data ?? [];
-        allItems.push(...(items as Array<Record<string, unknown>>));
+        allItems.push(...listItemsOf(toolName, response));
 
         if (fetchLimit && allItems.length > fetchLimit) {
           allItems = allItems.slice(0, fetchLimit);
