@@ -13,6 +13,7 @@ import type { Access, ListShape, ToolDefinition } from "../../src/tool-generator
 import { createUtilityTools } from "../../src/utilities.js";
 import { createNomenclaturesTools } from "../../src/nomenclatures-extended.js";
 import { createSalesAggregateTool } from "../../src/sales-aggregate-tool.js";
+import { createInventoryTurnoversTool } from "../../src/inventory-turnovers-tool.js";
 
 function def(name: string, path: string, access: Access, listShape: ListShape): ToolDefinition {
   return {
@@ -58,6 +59,7 @@ function makeCtx(over: Partial<Pick<ServerContext, "readOnly" | "writeSplit">> =
     utilities: [
       ...createUtilityTools(client, toolMap),
       createSalesAggregateTool(client),
+      createInventoryTurnoversTool(client, toolMap),
       ...createNomenclaturesTools(client),
     ],
     readOnly: false,
@@ -70,9 +72,9 @@ const text = (r: { content: Array<{ type: string; text?: string }> }) => r.conte
 const READ_ONLY_COPY = "Write operations are disabled: server runs with BIMP_MCP_READ_ONLY=true.";
 
 describe("tool list", () => {
-  it("tool list has 14 tools with annotations", () => {
+  it("tool list has 15 tools with annotations", () => {
     const list = buildToolList(makeCtx());
-    expect(list).toHaveLength(14);
+    expect(list).toHaveLength(15);
     expect(list.find((t) => t.name === "bimp_api")!.annotations).toMatchObject({ readOnlyHint: true });
     expect(list.find((t) => t.name === "bimp_api_write")!.annotations).toMatchObject({
       destructiveHint: true,
@@ -83,9 +85,9 @@ describe("tool list", () => {
     });
   });
 
-  it("read-only mode lists 10 tools", () => {
+  it("read-only mode lists 11 tools", () => {
     const names = buildToolList(makeCtx({ readOnly: true })).map((t) => t.name);
-    expect(names).toHaveLength(10);
+    expect(names).toHaveLength(11);
     for (const n of ["bimp_api_write", "bimp_bulk_update", "bimp_nomenclatures_upsert", "bimp_priceList_syncPrices"]) {
       expect(names).not.toContain(n);
     }
@@ -94,7 +96,7 @@ describe("tool list", () => {
   it("legacy mode: bimp_api accepts writes", async () => {
     const ctx = makeCtx({ writeSplit: false });
     const list = buildToolList(ctx);
-    expect(list).toHaveLength(13);
+    expect(list).toHaveLength(14);
     expect(list.map((t) => t.name)).not.toContain("bimp_api_write");
     const api = list.find((t) => t.name === "bimp_api")!;
     expect(api.annotations).toMatchObject({ destructiveHint: true });
@@ -114,7 +116,7 @@ describe("tool list", () => {
 
   it("read-only overrides legacy", async () => {
     const ctx = makeCtx({ writeSplit: false, readOnly: true });
-    expect(buildToolList(ctx)).toHaveLength(10);
+    expect(buildToolList(ctx)).toHaveLength(11);
     const r = await handleToolCall(ctx, "bimp_api", { tool_name: "bimp_salesInvoice_create" });
     expect(r.isError).toBe(true);
     expect(text(r)).toBe(READ_ONLY_COPY);

@@ -249,13 +249,14 @@ export async function fetchOffsetPages(
   client: BimpClient,
   toolDef: ToolDefinition,
   body: Record<string, unknown>,
-  opts: { pageConcurrency: number; limit?: number }
+  opts: { pageConcurrency: number; limit?: number; onRequest?: () => void }
 ): Promise<Row[]> {
   const concurrency = clampPageConcurrency(opts.pageConcurrency);
   const limit = opts.limit && opts.limit > 0 ? opts.limit : undefined;
   let endPage = limit ? Math.ceil(limit / PAGE_SIZE) : Infinity;
 
   const fetchPage = async (page: number): Promise<{ items: Row[]; total?: number }> => {
+    opts.onRequest?.();
     const response = await client.request(
       toolDef.metadata.method,
       toolDef.metadata.path,

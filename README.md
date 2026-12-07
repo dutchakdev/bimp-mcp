@@ -129,6 +129,7 @@ Annotated `readOnlyHint: true`, safe to auto-approve.
 | `bimp_batch_read` | Parallel read of full details for an array of UUIDs. Accepts read operations only. |
 | `bimp_nomenclature_findByArticle` | Find nomenclature records by article/SKU with local filtering. |
 | `bimp_sales_aggregate` | Server-side sales aggregation over a `period`: `matrix` / `abc` / `seasonality` / `all`. |
+| `bimp_inventory_turnovers` | Server-side stock-movement aggregation over `dateFrom`..`dateTo`: per nomenclature / warehouse quantities, `costMinor`, `sellThrough`, `daysOfCover`. See "Analytics: stock turnovers". |
 | `bimp_nomenclatures_read`, `bimp_nomenclatures_readList` | Product cards with planning/accounting fields (extended, undocumented endpoint). |
 
 ### Discovering parameters
@@ -235,6 +236,39 @@ need file (CSV/XLSX) outputs.
 > Revenue is FX-normalised to UAH with a static fallback rate (BIMP exposes no rate
 > API). For export-heavy data the non-UAH share can be large, so cross-currency ABC
 > is rate-sensitive; per-product seasonality is not.
+
+## Analytics: stock turnovers
+
+`bimp_inventory_turnovers` aggregates `POST /org2/inventory/api-readTurnovers`
+**server-side**. Use it for stock questions (what is selling, what is stuck, how many
+days of cover are left); use `bimp_sales_aggregate` for revenue, ABC and seasonality.
+
+- **Input:** `dateFrom`, `dateTo` (`YYYY-MM-DD`, inclusive), optional `warehouseUuids` /
+  `nomenclatureUuids`, `groupBy` (`nomenclature` default, `warehouse`,
+  `nomenclature_warehouse`), `nonZero` (default `true`), `sortBy` (`sale` default,
+  `closing`, `receipt`, `writeOff`, `opening`), `limit` (output rows, default 200),
+  `pageConcurrency` (1-8, default 4).
+- **Output:** `{ period, groupBy, rows, totals, meta }`. Each row has `qty` and `costMinor`
+  (`opening`, `receipt`, `sale`, `writeOff`, `transfer`, `closing`), plus `sellThrough` and
+  `daysOfCover`. `totals` cover every group, before `limit`. `meta` has `sourceRows`,
+  `pages` (list requests made), `returned` and `costNote`.
+- **Derived metrics** (defaults, isolated in `deriveStockMetrics`):
+  `sellThrough = sale / (opening + receipt)`, 4 decimals, `null` when the denominator is 0;
+  `daysOfCover = closing / (sale / days)`, 1 decimal, `null` when `sale` is 0. `days` is the
+  inclusive period length.
+- **Why server-side:** in a Nov 2026 measurement on the service-auth company,
+  `readTurnovers` returned 2,354 rows over 24 pages in about 24 s, too much for one tool
+  result. The tool fetches the pages in parallel and returns only the aggregate. By contrast
+  `readMovements(salesInvoice)` returned 5,016 rows over 51 sequential pages (about 50 s,
+  roughly 1 s/page and rising with offset) and carries `cost` but no sale price, so it does
+  **not** beat the existing list + enrich path of `bimp_sales_aggregate` (146 invoices = 148
+  calls, 8 in parallel). Sales analytics stay on `bimp_sales_aggregate`.
+- **Cost caveat:** `cost.*` are row **totals** (35 pcs with cost 0.35), not unit cost, and
+  are summed as-is in integer minor units (`costMinor`, never float). The value is BIMP's
+  accounting cost in company currency and can be a placeholder where prime cost is not
+  maintained (`meta.costNote`), so treat it as indicative.
+- Quantities are summed across warehouses; transfers are summed as-is (their sign
+  convention is unverified).
 
 ## Refreshing the API spec
 
