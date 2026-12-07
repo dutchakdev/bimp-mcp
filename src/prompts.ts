@@ -88,7 +88,7 @@ BIMP is a Ukrainian cloud ERP for SMBs. Key entities and their API names:
 
 ## Calling Tools: Read/Write Split
 
-- Reads go through **bimp_api** (\`tool_name\`, \`params\`, optional \`fields\`/\`light\` to shrink lists). It rejects write operations.
+- Reads go through **bimp_api** (\`tool_name\`, \`params\`, optional \`fields\`/\`light\` to shrink lists). In the default split mode it rejects write operations (legacy mode, BIMP_MCP_WRITE_SPLIT=false, lets it write too).
 - Writes (create, update, cancel, delete, upsert) go through **bimp_api_write**. The server may run with BIMP_MCP_READ_ONLY=true, in which case writes are unavailable and no request is sent.
 - Not sure which parameters an operation takes? Call **bimp_api_schema** with \`tool_name\` (one operation) or \`entity\` (all its operations). It only returns metadata, so it is safe in every mode.
 - Documents are cancelled with \`api-cancel\` operations (bimp_{entity}_cancel), not deleted.
@@ -212,7 +212,7 @@ Use the \`bimp_nomenclatures_read\`, \`bimp_nomenclatures_upsert\`, and \`bimp_n
 1. Fetch all nomenclature: bimp_fetch_all tool=bimp_nomenclature_readList
 2. Calculate new prices
 3. Use bimp_priceList_updatePrice or bimp_bulk_update tool=bimp_priceList_updatePrice for each item
-4. To make a whole price list match a target map, use bimp_priceList_syncPrices: it reads the existing prices and creates or updates only the missing or different ones
+4. To make a whole price list match a target map, use bimp_priceList_syncPrices: it reads the existing prices and creates or updates only the missing or different ones. It is a dry run by default (returns the plan, writes nothing); review the plan, then call it again with apply: true to write
 
 ## Mass Product Update
 1. Fetch products: bimp_fetch_all tool=bimp_nomenclature_readList with filters

@@ -28,7 +28,7 @@ Modes:
 - `BIMP_MCP_READ_ONLY=true` hides `bimp_api_write`, `bimp_bulk_update`, `bimp_nomenclatures_upsert` and `bimp_priceList_syncPrices` (11 tools) and rejects every write with no request sent.
 - `BIMP_MCP_WRITE_SPLIT=false` is the legacy mode (14 tools): no `bimp_api_write`, and `bimp_api` accepts writes.
 - Calling a write operation through `bimp_api` in the default mode returns an error naming `bimp_api_write`.
-- The generated names below (`bimp_salesInvoice_readList`, ...) are the `tool_name` values; they can also still be called directly.
+- The generated names below (`bimp_salesInvoice_readList`, ...) are the `tool_name` values. Call them through `bimp_api` / `bimp_api_write`. A direct call by generated name still works for reads; in the default mode a direct write name (e.g. `bimp_salesInvoice_create`) is refused with the same error, so writes go only through `bimp_api_write` (legacy mode still runs them).
 
 List results come in three shapes (`data[]`, `data{rows,total}`, `data{items,next_cursor}`); `bimp_fetch_all` handles all of them.
 
@@ -39,13 +39,15 @@ All operations follow `bimp_{entity}_{action}`:
 | Action | Description | Example |
 |--------|-------------|---------|
 | readList | List with pagination | `bimp_nomenclature_readList` |
-| read | Read single by UUID | `bimp_nomenclature_read` |
+| read | Read single by UUID | `bimp_salesInvoice_read` |
 | create | Create new | `bimp_nomenclature_create` |
 | update | Update existing | `bimp_nomenclature_update` |
-| delete | Delete by UUID | `bimp_nomenclature_delete` |
+| delete | Delete by UUID | `bimp_webhook_delete` |
 | cancel | Reverse a posted document | `bimp_salesInvoice_cancel` |
-| readStatuses | Get available statuses | `bimp_salesInvoice_readStatuses` |
-| updateStatus | Change status | `bimp_salesInvoice_updateStatus` |
+| readStatuses | Get available statuses | `bimp_counterparty_readStatuses` |
+| updateStatus | Change status | `bimp_counterparty_updateStatus` |
+
+Not every entity has every action (there is no `bimp_nomenclature_read`, for example); check with `bimp_api_schema { "entity": "..." }`.
 
 ## Utility Tools
 
@@ -54,12 +56,14 @@ Auto-paginate any readList endpoint. Handles offset, cursor, and page pagination
 
 ```json
 {
-  "tool": "bimp_nomenclature_readList",
+  "tool": "bimp_salesInvoice_readList",
   "limit": 50,
   "enrich": true,
-  "filters": { "nameContains": "gel" }
+  "filters": { "periodable": ["2026-01-01T00:00:00.000Z", "2026-03-31T23:59:59.000Z"] }
 }
 ```
+
+The result is `{ items, count, skip, hasMore }`. With `limit`, `hasMore` says whether more items follow (page on with `skip`). A pager stops after 1000 pages and then returns `hasMore: true` plus a `_warning`. `enrich` needs a matching `_read` operation (`bimp_salesInvoice_read` exists, `bimp_nomenclature_read` does not).
 
 **Always use `enrich: true`** for salesInvoice, specification, purchaseInvoice, production-order — their readList data is incomplete.
 
@@ -77,7 +81,7 @@ Read multiple items by UUID in parallel.
 
 ```json
 {
-  "tool": "bimp_nomenclature_read",
+  "tool": "bimp_salesInvoice_read",
   "uuids": ["uuid1", "uuid2", "uuid3"],
   "concurrency": 10
 }
@@ -119,10 +123,12 @@ Server-side stock analytics over `dateFrom`..`dateTo` (`YYYY-MM-DD`). Use it for
 { "dateFrom": "2026-10-01", "dateTo": "2026-10-31", "groupBy": "nomenclature", "sortBy": "sale", "limit": 50 }
 ```
 
+Output is `{ period, groupBy, totals, meta, rows }`; `totals` cover every group (before `nonZero` and `limit`), `limit` is capped at 1000. If the response is still too large it is truncated to fewer `rows` with `_truncated` (lower `limit` or use a coarser `groupBy`).
+
 Do not rebuild sales analytics on `readMovements`: it carries cost but no sale price and pages slowly (5,016 rows over 51 sequential pages took about 50 s). Use `bimp_sales_aggregate` for revenue. Cost is indicative only (see `meta.costNote`).
 
 ### bimp_priceList_syncPrices
-Syncs a price list to a target map: reads existing prices, then creates or updates only the missing or different ones. A write tool, hidden in read-only mode.
+Syncs a price list to a target map: reads existing prices, then creates or updates only the missing or different ones. **Dry run by default**: it returns the plan (`mode: "dry-run"`, `plannedWrites`) and writes nothing. Pass `apply: true` to write; even then nothing is written while any item has duplicate matches or a missing price. A write tool, hidden in read-only mode.
 
 ### Shrinking large readList pages
 `bimp_fetch_all` accepts `fields: [...]` (project to chosen top-level keys) and
@@ -203,8 +209,9 @@ To update a kit, add `uuid`. Reference GUIDs above are Ukrainian defaults (Бе�
 
 ### Fetch All Products with Details
 ```
-bimp_fetch_all { tool: "bimp_nomenclature_readList", enrich: true }
+bimp_fetch_all { tool: "bimp_nomenclature_readList", light: true }
 ```
+There is no `bimp_nomenclature_read`, so `enrich` does not apply here; for the full card (planning fields, kits) read single products with `bimp_nomenclatures_read`.
 
 ### Sales Analysis for a Period
 ```

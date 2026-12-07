@@ -151,7 +151,7 @@ Available only via extended tools (`bimp_nomenclatures_read`, `bimp_nomenclature
 | deliveryTerm | Delivery lead time in days |
 | plannedCost | Planned unit cost |
 
-These are NOT available in the standard `bimp_nomenclature_read` tool.
+These are NOT available on the standard `/org2/nomenclature/` operations (`bimp_nomenclature_readList` and friends; there is no `bimp_nomenclature_read`).
 
 ## Procurement Analysis Pattern
 

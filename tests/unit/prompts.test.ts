@@ -27,6 +27,14 @@ describe("prompts", () => {
     expect(text).toContain("readMovements");
   });
 
+  it("split wording is mode-qualified and syncPrices is a dry run by default (M5)", () => {
+    expect(PROMPT_TEXTS.bimp_erp_context.text).toContain("In the default split mode it rejects write operations");
+    const bulk = PROMPT_TEXTS.bimp_bulk_operations.text;
+    expect(bulk).toContain("bimp_priceList_syncPrices");
+    expect(bulk).toContain("dry run by default");
+    expect(bulk).toContain("apply: true");
+  });
+
   it("workflow prompts mention cancel", () => {
     expect(PROMPT_TEXTS.bimp_sales_workflow.text).toContain("api-cancel");
     expect(PROMPT_TEXTS.bimp_procurement_workflow.text).toContain("api-cancel");

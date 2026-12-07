@@ -125,7 +125,7 @@ Annotated `readOnlyHint: true`, safe to auto-approve.
 | `bimp_api` | Call any **read** operation (`tool_name`, `params`). Optional `fields` / `light` shrink list results. Reads are retried on 429/502/503/504 and network errors. |
 | `bimp_api_schema` | Describe operations (parameters, response fields) by `tool_name` or `entity`. |
 | `bimp_auth_listCompanies` | List accessible companies. |
-| `bimp_fetch_all` | Auto-paginate any readList (offset, cursor, page; `data` / `data.rows` / `data.items` shapes). Offset pages are fetched concurrently (`pageConcurrency`, 1-8, default 4). Required body fields (e.g. `period`) go in `filters`. `enrich` fetches full details per record; `fields` / `light` project results. Accepts read operations only. |
+| `bimp_fetch_all` | Auto-paginate any readList (offset, cursor, page; `data` / `data.rows` / `data.items` shapes). Offset pages are fetched concurrently (`pageConcurrency`, 1-8, default 4). Required body fields (e.g. `period`) go in `filters`. `enrich` fetches full details per record; `fields` / `light` project results. Returns `{ items, count, skip, hasMore }`; with `limit`, `hasMore` tells whether more items follow. Every pager stops after 1000 pages, then returns `hasMore: true` and a `_warning`. Accepts read operations only. |
 | `bimp_batch_read` | Parallel read of full details for an array of UUIDs. Accepts read operations only. |
 | `bimp_nomenclature_findByArticle` | Find nomenclature records by article/SKU with local filtering. |
 | `bimp_sales_aggregate` | Server-side sales aggregation over a `period`: `matrix` / `abc` / `seasonality` / `all`. |
@@ -163,36 +163,49 @@ Annotated `destructiveHint: true`, keep them on prompt. Hidden and rejected in r
 | `bimp_api_write` | Call any **write** operation (create, update, cancel, delete, ...). Never retried. |
 | `bimp_bulk_update` | Mass update with batched concurrency. Accepts only `update*` / `upsert` operations. |
 | `bimp_nomenclatures_upsert` | Create or update a product via the extended endpoint. |
-| `bimp_priceList_syncPrices` | Sync a price list to a target price map: reads existing prices, creates or updates only the missing or different ones. |
+| `bimp_priceList_syncPrices` | Sync a price list to a target price map: reads existing prices, creates or updates only the missing or different ones. Dry run by default (returns the plan); `apply: true` writes. |
 
 `bimp_auth_switchCompany` changes the session company, not ERP data. It is neither read-only nor destructive and stays available in read-only mode.
 
-Generated names such as `bimp_salesInvoice_readList` can still be called directly for backward compatibility, under the same read/write and read-only rules.
+Generated names such as `bimp_salesInvoice_readList` can still be called directly for backward compatibility. Direct **read** names work in every mode. In the default split mode a direct **write** name (e.g. `bimp_salesInvoice_create`) is refused before any request with `bimp_salesInvoice_create is a write operation. Use bimp_api_write.`; legacy mode (`BIMP_MCP_WRITE_SPLIT=false`) still runs it; read-only mode refuses it like every other write.
+
+### Large results
+
+Tool results are compact JSON capped at 80,000 characters. A larger result is cut to fit: the list is shortened, every other key (e.g. `totals`, `meta`) is kept, and `_truncated: { total, returned, message }` says how to get the rest. The hint depends on the tool: `bimp_api` — lower `params.pagination.count` or use `fields` / `light`; `bimp_fetch_all` — use `limit` / `skip` or `fields` / `light` (its `count` then equals the returned length and `hasMore` is `true`); `bimp_inventory_turnovers` — lower `limit` or use a coarser `groupBy`.
 
 ### Read-only mode
 
-Set `BIMP_MCP_READ_ONLY=true` (or `1`) to make the server unable to change ERP data:
+Set `BIMP_MCP_READ_ONLY=true` (or `1`, `yes`, `on`; case and surrounding spaces are ignored) to make the server unable to change ERP data. The flag fails closed: unset, empty, `false`, `0`, `no` or `off` keep writes enabled, and **any other value turns read-only on** and logs a one-line warning to stderr. At startup the server logs its effective mode to stderr, e.g. `bimp-mcp: mode=split read-only=false`.
 
 - `bimp_api_write`, `bimp_bulk_update`, `bimp_nomenclatures_upsert` and `bimp_priceList_syncPrices` are not listed.
 - Write operations are rejected on every route (`bimp_api`, `bimp_api_write`, direct generated names, utilities) with `Write operations are disabled: server runs with BIMP_MCP_READ_ONLY=true.` and no request reaches BIMP.
 - It overrides `BIMP_MCP_WRITE_SPLIT`.
 
-Claude Code allowlist hint: allow `mcp__bimp__bimp_api` and the other read tools in your permissions, and leave `mcp__bimp__bimp_api_write` and the write utilities on prompt. This is safe only while `BIMP_MCP_WRITE_SPLIT` is on (see below).
+Claude Code allowlist hint: allow `mcp__bimp__bimp_api` and the other read tools by name in your permissions (not a `mcp__bimp__*` wildcard), and leave `mcp__bimp__bimp_api_write` and the write utilities on prompt. In split mode a direct generated write name is refused, so writes can only go through `bimp_api_write`. This is safe only while `BIMP_MCP_WRITE_SPLIT` is on (see below).
 
 ### `BIMP_MCP_WRITE_SPLIT` toggle
 
-Default on. Setting it to `false` or `0` brings back the v0.6 behaviour:
+Default on. Setting it to `false`, `0`, `no` or `off` (any case) brings back the v0.6 routing; any other value keeps it on:
 
 | | `WRITE_SPLIT` on (default) | `WRITE_SPLIT=false` (legacy) |
 |---|---|---|
 | `bimp_api` | read operations only, `readOnlyHint: true` | read and write operations, `destructiveHint: true` |
 | `bimp_api_write` | listed | not listed, but still callable |
+| direct generated write names | refused, error names `bimp_api_write` | executed |
 
 Do not use the read-tool allowlist hint in legacy mode: `bimp_api` can write there.
 
 ### Migrating from 0.6
 
-Writes moved from `bimp_api` to `bimp_api_write`: calling `bimp_api` with a create/update/cancel/delete operation now returns an error that names `bimp_api_write`. Update prompts and permission allowlists accordingly, or set `BIMP_MCP_WRITE_SPLIT=false` to keep the old behaviour. Tool results are now compact JSON (no indentation), and errors from BIMP carry the API's own message.
+Writes moved from `bimp_api` to `bimp_api_write`: calling `bimp_api` (or a direct generated write name) with a create/update/cancel/delete operation now returns an error that names `bimp_api_write`. Update prompts and permission allowlists accordingly, or set `BIMP_MCP_WRITE_SPLIT=false` to keep the old `bimp_api` routing.
+
+`BIMP_MCP_WRITE_SPLIT=false` does **not** restore everything. These differ from 0.6 in both modes:
+
+- **Utility guards.** `bimp_fetch_all` and `bimp_batch_read` accept read operations only. `bimp_bulk_update` accepts only `update*` / `upsert` operations, so a create, cancel, delete or `bimp_counterparty_insert` through it now fails before any request; send those one by one through `bimp_api` (legacy) or `bimp_api_write` (split). The guard error names the write route of the current mode: `bimp_api_write` in split mode, `bimp_api` in legacy mode.
+- **Error format.** Errors from BIMP read `BIMP <status> <METHOD> <path>: <BIMP's own message>`.
+- **Output.** Results are compact JSON (no indentation); oversized lists are truncated with a tool-specific `_truncated` hint (see "Large results").
+- **`bimp_fetch_all` with `limit`** now reports `hasMore` correctly (0.6 always returned `false`).
+- **Flags.** `BIMP_MCP_READ_ONLY` is case-insensitive and fails closed: a value such as `TRUE` or `enabled` now turns read-only on.
 
 ## Prompts
 
@@ -210,8 +223,11 @@ Writes moved from `bimp_api` to `bimp_api_write`: calling `bimp_api` with a crea
 **Telemetry is disabled by default.** Opt in by setting `BIMP_MCP_LOG_FILE`; the
 server then records every BIMP API call as JSON Lines — one object per request with
 `ts`, `method`, `path`, `params` (truncated), `status`, `latencyMs`, and `bytes`.
-Auth credentials never pass through this path, so they are not logged. When the
-variable is unset, logging is a no-op (nothing is written) and never throws.
+Auth credentials never pass through this path, so they are not logged. Sensitive keys
+inside `params` are redacted before logging: any key matching
+`secret|password|token|authorization|authkey|extraheaders` (case-insensitive, at any
+depth, including inside arrays) is written as `"***"`. When the variable is unset,
+logging is a no-op (nothing is written) and never throws.
 
 ```env
 BIMP_MCP_LOG_FILE=logs/session.jsonl
@@ -246,12 +262,14 @@ days of cover are left); use `bimp_sales_aggregate` for revenue, ABC and seasona
 - **Input:** `dateFrom`, `dateTo` (`YYYY-MM-DD`, inclusive), optional `warehouseUuids` /
   `nomenclatureUuids`, `groupBy` (`nomenclature` default, `warehouse`,
   `nomenclature_warehouse`), `nonZero` (default `true`), `sortBy` (`sale` default,
-  `closing`, `receipt`, `writeOff`, `opening`), `limit` (output rows, default 200),
+  `closing`, `receipt`, `writeOff`, `opening`), `limit` (output rows, default 200, max 1000),
   `pageConcurrency` (1-8, default 4).
-- **Output:** `{ period, groupBy, rows, totals, meta }`. Each row has `qty` and `costMinor`
+- **Output:** `{ period, groupBy, totals, meta, rows }` — `rows` last, so a truncated response
+  still carries `totals` and `meta`. Each row has `qty` and `costMinor`
   (`opening`, `receipt`, `sale`, `writeOff`, `transfer`, `closing`), plus `sellThrough` and
-  `daysOfCover`. `totals` cover every group, before `limit`. `meta` has `sourceRows`,
-  `pages` (list requests made), `returned` and `costNote`.
+  `daysOfCover`. `totals` cover every group, before `nonZero` and `limit`. `meta` has
+  `sourceRows`, `pages` (list requests made), `returned` and `costNote`. If the source has
+  more than 1000 pages the tool stops there and adds `_warning` (totals are then partial).
 - **Derived metrics** (defaults, isolated in `deriveStockMetrics`):
   `sellThrough = sale / (opening + receipt)`, 4 decimals, `null` when the denominator is 0;
   `daysOfCover = closing / (sale / days)`, 1 decimal, `null` when `sale` is 0. `days` is the
@@ -283,6 +301,9 @@ npm run spec:sync   # fetch the live spec, print a diff summary, overwrite bimp-
 npm run spec:check  # same diff, no write; exits 1 on any added/removed/changed operation
 ```
 
+Both exit `2` when the docs page cannot be fetched (60 s timeout) or parsed, so `1` always
+means drift.
+
 The diff lists new and removed operations plus added/removed request (`req:`) and
 response (`res:`) fields, computed on normalized schemas. The `Spec drift` GitHub workflow
 runs `spec:check` every Monday (07:00 UTC) and on manual dispatch, writing the diff to the
@@ -304,8 +325,15 @@ flowchart LR
 npm test                  # Unit tests (mocked, no API calls)
 npm run test:integration  # Integration tests (requires env vars)
 npm run test:functional   # Functional E2E tests (requires env vars)
-npm run test:all          # All tests
+npm run test:live         # Live read-only suite against the real ERP (service auth from .env)
+npm run smoke:readonly    # Build, start dist/index.js over stdio with BIMP_MCP_READ_ONLY=true, check tools and a few live reads (needs .env)
+npm run test:all          # All vitest projects, including the live one
 ```
+
+`test:live` runs only when `BIMP_AUTH_PROVIDER=service` and `BIMP_AUTH_KEY` are set, and
+otherwise skips. Its context is hard-coded read-only, and `smoke:readonly` forces
+`BIMP_MCP_READ_ONLY=true`, so neither can write. Note that `test:all` now includes the live
+project: with service credentials in `.env` it calls the real ERP (reads only).
 
 ## License
 
