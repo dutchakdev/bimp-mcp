@@ -81,7 +81,13 @@ describe("tool list", () => {
     expect(list.find((t) => t.name === "bimp_api")!.annotations).toMatchObject({ readOnlyHint: true });
     expect(list.find((t) => t.name === "bimp_api_write")!.annotations).toMatchObject({
       destructiveHint: true,
+      idempotentHint: false,
     });
+    for (const n of ["bimp_bulk_update", "bimp_nomenclatures_upsert", "bimp_priceList_syncPrices"]) {
+      const annotations = list.find((t) => t.name === n)!.annotations;
+      expect(annotations, n).toMatchObject({ destructiveHint: true });
+      expect(annotations, n).not.toHaveProperty("readOnlyHint");
+    }
     expect(list.find((t) => t.name === "bimp_auth_switchCompany")!.annotations).toEqual({
       readOnlyHint: false,
       destructiveHint: false,
@@ -108,7 +114,7 @@ describe("tool list", () => {
 
     await handleToolCall(ctx, "bimp_api", { tool_name: "bimp_salesInvoice_create", params: { a: 1 } });
     expect(request).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[0][3]).not.toEqual({ retry: true });
+    expect(request.mock.calls[0][3]?.retry).toBeUndefined();
   });
 
   it("legacy mode keeps bimp_api_write callable", async () => {
@@ -279,12 +285,13 @@ describe("routing", () => {
     await handleToolCall(ctx, "bimp_api", { tool_name: "bimp_salesInvoice_readList" });
     expect(request.mock.calls[0][3]).toEqual({ retry: true });
     await handleToolCall(ctx, "bimp_api_write", { tool_name: "bimp_salesInvoice_create" });
-    expect(request.mock.calls[1][3]).not.toEqual({ retry: true });
+    expect(request.mock.calls[1][3]?.retry).toBeUndefined();
   });
 
   it("direct generated names stay routable", async () => {
     await handleToolCall(ctx, "bimp_salesInvoice_readList", {});
     expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][3]).toEqual({ retry: true });
   });
 
   it("split mode rejects a direct generated write name before any request (M3)", async () => {
@@ -300,6 +307,7 @@ describe("routing", () => {
     expect(r.isError).toBeUndefined();
     expect(request).toHaveBeenCalledTimes(1);
     expect(request.mock.calls[0][2]).toEqual({ a: 1 });
+    expect(request.mock.calls[0][3]?.retry).toBeUndefined();
   });
 
   it("BimpApiError becomes isError text", async () => {

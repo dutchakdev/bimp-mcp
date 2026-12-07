@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BimpClient } from "../../src/client.js";
 import { BimpApiError } from "../../src/errors.js";
+import { handleToolCall, type ServerContext } from "../../src/server-tools.js";
+import type { ToolDefinition } from "../../src/tool-generator.js";
 
 const mockFetch = vi.fn();
 vi.stubGlobal("fetch", mockFetch);
@@ -161,9 +163,53 @@ describe("telemetry redaction in the client", () => {
       extraHeaders: { X: "y" },
     });
     expect(existsSync(file)).toBe(true);
-    const line = readFileSync(file, "utf-8");
-    expect(line).not.toContain('\\"s\\"');
-    expect(line).toContain("***");
-    expect(line).toContain("u");
+    const lines = readFileSync(file, "utf-8").trim().split("\n");
+    expect(lines).toHaveLength(1);
+    const entry = JSON.parse(lines[0]) as { path: string; params: string };
+    expect(entry.path).toBe("/org2/webhook/api-upsert");
+    expect(JSON.parse(entry.params)).toEqual({ secret: "***", url: "u", extraHeaders: "***" });
+  });
+});
+
+describe("Review Focus 2 end to end", () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+    mockLogin();
+  });
+
+  it("bimp_api_write create that times out surfaces once and is never retried", async () => {
+    const abort = Object.assign(new Error("aborted"), { name: "AbortError" });
+    mockFetch.mockRejectedValue(abort);
+    const createDef: ToolDefinition = {
+      name: "bimp_salesInvoice_create",
+      description: "",
+      inputSchema: { type: "object", properties: {} },
+      metadata: {
+        method: "POST",
+        path: "/org2/salesInvoice/api-create",
+        tag: "SalesInvoice",
+        paginationType: "none",
+        pathParams: [],
+        access: "write",
+        listShape: "none",
+        summary: "",
+      },
+    };
+    const ctx: ServerContext = {
+      client: newClient(),
+      tools: [createDef],
+      toolMap: new Map([[createDef.name, createDef]]),
+      utilities: [],
+      readOnly: false,
+      writeSplit: true,
+    };
+    const r = await handleToolCall(ctx, "bimp_api_write", {
+      tool_name: "bimp_salesInvoice_create",
+      params: { counterparty: { uuid: "c" } },
+    });
+    expect(r.isError).toBe(true);
+    expect((r.content[0] as { text: string }).text).toBe("Error: aborted");
+    expect(apiCalls()).toHaveLength(1);
+    expect(String(apiCalls()[0][0])).toContain("/org2/salesInvoice/api-create");
   });
 });

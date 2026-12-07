@@ -63,6 +63,7 @@ describe.skipIf(!live)("live read-only (service mode)", () => {
       fields: ["uuid", "date"],
     });
     const items: Array<Record<string, unknown>> = res.data ?? res.items;
+    expect(items.length).toBeGreaterThan(0);
     expect(items.length).toBeLessThanOrEqual(3);
     for (const it of items) {
       expect(Object.keys(it).every((k) => k === "uuid" || k === "date")).toBe(true);
@@ -115,6 +116,8 @@ describe.skipIf(!live)("live read-only (service mode)", () => {
       `${r.document?.uuid}|${r.nomenclature?.uuid}|${r.quantity}`;
     const concurrent = await json("bimp_fetch_all", { ...base, pageConcurrency: 4 });
     const sequential = await json("bimp_fetch_all", { ...base, pageConcurrency: 1 });
+    // More than one page, so the concurrent window is actually exercised.
+    expect(sequential.items.length).toBeGreaterThan(100);
     expect(concurrent.items.length).toBe(sequential.items.length);
     expect(concurrent.items.map(key)).toEqual(sequential.items.map(key));
   });
@@ -122,6 +125,8 @@ describe.skipIf(!live)("live read-only (service mode)", () => {
   it("cursor pagination", async () => {
     const orgs = await json("bimp_fetch_all", { tool: "bimp_organization_readList", limit: 1 });
     const whs = await json("bimp_fetch_all", { tool: "bimp_warehouse_readList", limit: 1 });
+    expect(orgs.items.length).toBeGreaterThan(0);
+    expect(whs.items.length).toBeGreaterThan(0);
     const orgId = orgs.items[0].uuid;
     const warehouseId = whs.items[0].uuid;
     const res = await json("bimp_fetch_all", {
@@ -129,6 +134,7 @@ describe.skipIf(!live)("live read-only (service mode)", () => {
       filters: { orgId, warehouseId },
       limit: 150,
     });
+    expect(res.items.length).toBeGreaterThan(0);
     expect(res.items.length).toBeLessThanOrEqual(150);
     const ids = res.items.map((i: Record<string, unknown>) => JSON.stringify(i.uuid ?? i.id ?? i));
     expect(new Set(ids).size).toBe(ids.length);
