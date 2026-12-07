@@ -62,6 +62,15 @@ describe("aggregateTurnovers", () => {
     expect(aggregateTurnovers(rows, { ...base, nonZero: false }).rows).toHaveLength(2);
   });
 
+  it("totals cover every group, before nonZero and limit (I4)", () => {
+    const rows = [row("a", "1", { sale: 2, closing: 1 }, { closing: 1 }), row("z", "1", {}, { closing: 0.05 })];
+    const filtered = aggregateTurnovers(rows, { ...base, nonZero: true, limit: 1 });
+    const all = aggregateTurnovers(rows, { ...base, nonZero: false });
+    expect(filtered.rows.map((r) => r.uuid)).toEqual(["n-a"]);
+    expect(filtered.totals).toEqual(all.totals);
+    expect(filtered.totals.costMinor.closing).toBe(105);
+  });
+
   it("sortBy and limit", () => {
     const rows = [
       row("a", "1", { sale: 5, closing: 1 }),

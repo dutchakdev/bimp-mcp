@@ -103,16 +103,17 @@ export function aggregateTurnovers(
     }
   }
 
-  let list = [...groups.values()];
-  if (opts.nonZero) list = list.filter((g) => QTY_KEYS.some((k) => g.qty[k] !== 0));
-
+  // Totals cover every group, before the nonZero filter and the limit.
   const totals = { qty: emptyQty(), costMinor: emptyQty() };
-  for (const g of list) {
+  for (const g of groups.values()) {
     for (const k of QTY_KEYS) {
       totals.qty[k] += g.qty[k];
       totals.costMinor[k] += g.costMinor[k];
     }
   }
+
+  let list = [...groups.values()];
+  if (opts.nonZero) list = list.filter((g) => QTY_KEYS.some((k) => g.qty[k] !== 0));
 
   list.sort((a, b) => b.qty[opts.sortBy] - a.qty[opts.sortBy] || a.name.localeCompare(b.name));
 
