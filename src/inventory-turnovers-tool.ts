@@ -1,6 +1,6 @@
 import type { BimpClient } from "./client.js";
 import type { ToolDefinition } from "./tool-generator.js";
-import { assertReadOp, fetchOffsetPages, type UtilityTool } from "./utilities.js";
+import { assertReadOp, fetchOffsetPages, PAGE_CAP_WARNING, type UtilityTool } from "./utilities.js";
 import {
   aggregateTurnovers,
   QTY_KEYS,
@@ -13,6 +13,7 @@ const OP = "bimp_inventory_readTurnovers";
 const GROUP_BYS: GroupBy[] = ["nomenclature", "warehouse", "nomenclature_warehouse"];
 const SORT_BYS: Array<keyof Qty> = ["sale", "closing", "receipt", "writeOff", "opening"];
 const DEFAULT_LIMIT = 200;
+const MAX_LIMIT = 1000;
 const COST_NOTE =
   "cost is BIMP's accounting cost in company currency (minor units); it can be a placeholder where prime cost is not maintained";
 const DATE_ERR = (name: string) => `${name} must be a real date in YYYY-MM-DD format`;
@@ -66,7 +67,7 @@ export function createInventoryTurnoversTool(
       "revenue/ABC/seasonality. params: dateFrom, dateTo (YYYY-MM-DD, inclusive, required); " +
       "warehouseUuids, nomenclatureUuids (optional filters); groupBy nomenclature (default) | " +
       "warehouse | nomenclature_warehouse; nonZero (default true); sortBy sale (default) | closing | " +
-      "receipt | writeOff | opening; limit (output rows, default 200; totals cover all groups); " +
+      "receipt | writeOff | opening; limit (output rows, default 200, max 1000; totals cover all groups); " +
       "pageConcurrency (1-8, default 4).",
     inputSchema: {
       type: "object",
@@ -78,7 +79,11 @@ export function createInventoryTurnoversTool(
         groupBy: { type: "string", enum: GROUP_BYS, description: "Grouping (default nomenclature)." },
         nonZero: { type: "boolean", description: "Drop groups whose quantities are all 0 (default true)." },
         sortBy: { type: "string", enum: SORT_BYS, description: "Quantity to sort by, descending (default sale)." },
-        limit: { type: "number", description: `Max output rows (default ${DEFAULT_LIMIT}); totals ignore it.` },
+        limit: {
+          type: "number",
+          maximum: MAX_LIMIT,
+          description: `Max output rows (default ${DEFAULT_LIMIT}, max ${MAX_LIMIT}); totals ignore it.`,
+        },
         pageConcurrency: { type: "number", description: "Parallel page fetches, 1-8 (default 4)." },
       },
       required: ["dateFrom", "dateTo"],
@@ -95,7 +100,10 @@ export function createInventoryTurnoversTool(
       if (!SORT_BYS.includes(sortBy)) throw new Error(`sortBy must be one of: ${SORT_BYS.join(", ")}`);
       const nonZero = params.nonZero === undefined ? true : Boolean(params.nonZero);
       const limitRaw = params.limit === undefined ? DEFAULT_LIMIT : Number(params.limit);
-      const limit = Number.isFinite(limitRaw) && limitRaw >= 0 ? Math.floor(limitRaw) : DEFAULT_LIMIT;
+      const limit = Math.min(
+        MAX_LIMIT,
+        Number.isFinite(limitRaw) && limitRaw >= 0 ? Math.floor(limitRaw) : DEFAULT_LIMIT
+      );
 
       const toolDef = toolMap.get(OP);
       if (!toolDef) throw new Error(`Operation ${OP} is not available in the loaded API spec`);
@@ -111,7 +119,7 @@ export function createInventoryTurnoversTool(
       }
 
       let pages = 0;
-      const raw = await fetchOffsetPages(client, toolDef, body, {
+      const { items: raw, capped } = await fetchOffsetPages(client, toolDef, body, {
         pageConcurrency: Number(params.pageConcurrency ?? 4),
         onRequest: () => {
           pages++;
@@ -123,12 +131,14 @@ export function createInventoryTurnoversTool(
         { groupBy, nonZero, sortBy, limit, days }
       );
 
+      // Small keys first and rows last, so a truncated response keeps totals/meta.
       return {
         period: [params.dateFrom, params.dateTo],
         groupBy,
-        rows: agg.rows,
         totals: agg.totals,
         meta: { sourceRows: raw.length, pages, returned: agg.rows.length, costNote: COST_NOTE },
+        ...(capped ? { _warning: PAGE_CAP_WARNING } : {}),
+        rows: agg.rows,
       };
     },
   };

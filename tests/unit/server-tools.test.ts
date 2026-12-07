@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { BimpClient } from "../../src/client.js";
 import { BimpApiError } from "../../src/errors.js";
+import { getListItems } from "../../src/list-shape.js";
 import {
   buildToolList,
   formatResult,
   handleToolCall,
+  MAX_RESPONSE_SIZE,
   modeLine,
   parseFlags,
   suggestToolNames,
@@ -397,6 +399,96 @@ describe("formatResult", () => {
     expect(parsed._truncated.total).toBe(2000);
     expect(parsed._truncated.returned).toBe(parsed.data.rows.length);
     expect(parsed.data.rows.length).toBeLessThan(2000);
+  });
+
+  it("uses a neutral hint by default and the caller's hint when given (I1)", () => {
+    const items = Array.from({ length: 500 }, (_, i) => ({ id: i, pad: "x".repeat(90) }));
+    const neutral = JSON.parse(formatResult({ items }, 10_000));
+    expect(neutral._truncated.message).toMatch(/^Response truncated: showing \d+ of 500 items\./);
+    expect(neutral._truncated.message).not.toContain("skip");
+    const custom = JSON.parse(formatResult({ items }, 10_000, (n) => `Try ${n}.`));
+    expect(custom._truncated.message).toContain(`Try ${custom._truncated.returned}.`);
+  });
+});
+
+describe("list location (I1)", () => {
+  it("finds a top-level rows array and keeps every sibling key", () => {
+    const loc = getListItems({ period: ["a", "b"], totals: { x: 1 }, rows: [1, 2, 3], meta: { y: 2 } })!;
+    expect(loc.items).toEqual([1, 2, 3]);
+    expect(loc.replace([1])).toEqual({ period: ["a", "b"], totals: { x: 1 }, rows: [1], meta: { y: 2 } });
+  });
+
+  it("checks items, data, data.rows and data.items before top-level rows", () => {
+    expect(getListItems({ items: [1], rows: [2] })!.items).toEqual([1]);
+    expect(getListItems({ data: [1], rows: [2] })!.items).toEqual([1]);
+    expect(getListItems({ data: { rows: [1] }, rows: [2] })!.items).toEqual([1]);
+    expect(getListItems({ data: { items: [1] }, rows: [2] })!.items).toEqual([1]);
+  });
+});
+
+describe("output truncation through handleToolCall (I1)", () => {
+  const turnoversDef = def("bimp_inventory_readTurnovers", "/org2/inventory/api-readTurnovers", "read", "array");
+
+  it("turnovers output above the limit stays valid JSON and keeps totals and meta", async () => {
+    const ctx = makeCtx();
+    ctx.toolMap.set(turnoversDef.name, turnoversDef);
+    const source = Array.from({ length: 1000 }, (_, i) => ({
+      warehouse: { uuid: `wh-${i % 7}`, name: `Warehouse number ${i % 7} `.padEnd(40, "w") },
+      nomenclature: { uuid: `nom-${i}`, name: `Nomenclature item ${i} `.padEnd(40, "n") },
+      quantity: { opening: 5, receipt: 3, sale: 1 + (i % 9), writeOff: 0, transfer: 0, closing: 7 },
+      cost: { opening: 1.5, receipt: 0.9, sale: 0.3, writeOff: 0, transfer: 0, closing: 2.1 },
+    }));
+    request.mockImplementation(async (_m: string, _p: string, body: { pagination: { offset: number } }) => ({
+      success: true,
+      data: source.slice(body.pagination.offset, body.pagination.offset + 100),
+    }));
+    const r = await handleToolCall(ctx, "bimp_inventory_turnovers", {
+      dateFrom: "2026-11-01",
+      dateTo: "2026-11-30",
+      groupBy: "nomenclature_warehouse",
+      limit: 1000,
+    });
+    expect(r.isError).toBeUndefined();
+    const raw = text(r);
+    expect(raw.length).toBeLessThanOrEqual(MAX_RESPONSE_SIZE);
+    const out = JSON.parse(raw);
+    expect(Object.keys(out).slice(0, 4)).toEqual(["period", "groupBy", "totals", "meta"]);
+    expect(out.totals.qty.sale).toBe(source.reduce((s, x) => s + x.quantity.sale, 0));
+    expect(out.meta.sourceRows).toBe(1000);
+    expect(out._truncated.total).toBe(1000);
+    expect(out._truncated.returned).toBe(out.rows.length);
+    expect(out.rows.length).toBeGreaterThan(0);
+    expect(out.rows.length).toBeLessThan(1000);
+    expect(out._truncated.message).toContain("limit");
+    expect(out._truncated.message).toContain("groupBy");
+  });
+
+  it("bimp_api truncation hint mentions pagination", async () => {
+    const ctx = makeCtx();
+    request.mockResolvedValue({
+      success: true,
+      data: Array.from({ length: 2000 }, (_, i) => ({ uuid: `u${i}`, pad: "x".repeat(60) })),
+    });
+    const r = await handleToolCall(ctx, "bimp_api", { tool_name: "bimp_salesInvoice_readList" });
+    const out = JSON.parse(text(r));
+    expect(out.success).toBe(true);
+    expect(out._truncated.total).toBe(2000);
+    expect(out._truncated.message).toContain("pagination");
+  });
+
+  it("fetch_all truncation sets count to the returned length and hasMore true", async () => {
+    const ctx = makeCtx();
+    request.mockResolvedValue({
+      success: true,
+      data: Array.from({ length: 1000 }, (_, i) => ({ uuid: `u${i}`, pad: "x".repeat(150) })),
+    });
+    const r = await handleToolCall(ctx, "bimp_fetch_all", { tool: "bimp_salesInvoice_readList" });
+    const out = JSON.parse(text(r));
+    expect(out._truncated.total).toBe(1000);
+    expect(out.items.length).toBe(out._truncated.returned);
+    expect(out.count).toBe(out.items.length);
+    expect(out.hasMore).toBe(true);
+    expect(out._truncated.message).toContain("skip");
   });
 });
 

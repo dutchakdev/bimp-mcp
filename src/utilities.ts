@@ -232,6 +232,18 @@ type Row = Record<string, unknown>;
 const DEFAULT_PAGE_CONCURRENCY = 4;
 const MAX_PAGE_CONCURRENCY = 8;
 
+/** Hard stop for every pager: at most this many page requests per call. */
+export const MAX_PAGES = 1000;
+export const PAGE_CAP_WARNING =
+  `Stopped after ${MAX_PAGES} pages (page cap); the result is incomplete. ` +
+  "Narrow the filters or the period to fetch the rest.";
+
+/** Items from a pager; `capped` is true when it stopped at MAX_PAGES with more data possible. */
+export interface PagedItems {
+  items: Row[];
+  capped: boolean;
+}
+
 function clampPageConcurrency(value: unknown): number {
   const n = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : DEFAULT_PAGE_CONCURRENCY;
   return Math.min(MAX_PAGE_CONCURRENCY, Math.max(1, n));
@@ -243,16 +255,17 @@ function clampPageConcurrency(value: unknown): number {
  * are trimmed to `limit`. A window never requests pages past the one that
  * reaches `limit`, and stops at the first short page (later pages in that
  * window are discarded). For `rows` shape the first page's `total` bounds the
- * remaining pages.
+ * remaining pages. Never requests more than MAX_PAGES pages.
  */
 export async function fetchOffsetPages(
   client: BimpClient,
   toolDef: ToolDefinition,
   body: Record<string, unknown>,
   opts: { pageConcurrency: number; limit?: number; onRequest?: () => void }
-): Promise<Row[]> {
+): Promise<PagedItems> {
   const concurrency = clampPageConcurrency(opts.pageConcurrency);
   const limit = opts.limit && opts.limit > 0 ? opts.limit : undefined;
+  // Natural end (limit, or the rows-shape total); the loop also stops at MAX_PAGES.
   let endPage = limit ? Math.ceil(limit / PAGE_SIZE) : Infinity;
 
   const fetchPage = async (page: number): Promise<{ items: Row[]; total?: number }> => {
@@ -276,15 +289,16 @@ export async function fetchOffsetPages(
     const first = await fetchPage(0);
     all.push(...first.items);
     nextPage = 1;
-    if (first.items.length < PAGE_SIZE) return finish(all, limit);
+    if (first.items.length < PAGE_SIZE) return finish(all, limit, false);
     if (first.total !== undefined) endPage = Math.min(endPage, Math.ceil(first.total / PAGE_SIZE));
   }
 
-  while (nextPage < endPage && !(limit && all.length >= limit)) {
-    const windowEnd = Math.min(nextPage + concurrency, endPage);
+  let short = false;
+  const stopPage = () => Math.min(endPage, MAX_PAGES);
+  while (nextPage < stopPage() && !(limit && all.length >= limit)) {
+    const windowEnd = Math.min(nextPage + concurrency, stopPage());
     const pages = Array.from({ length: windowEnd - nextPage }, (_, i) => nextPage + i);
     const results = await Promise.all(pages.map(fetchPage));
-    let short = false;
     for (const r of results) {
       all.push(...r.items);
       if (r.items.length < PAGE_SIZE) {
@@ -296,11 +310,13 @@ export async function fetchOffsetPages(
     nextPage = windowEnd;
   }
 
-  return finish(all, limit);
+  // Capped: stopped at MAX_PAGES on a full page before the natural end.
+  const capped = !short && nextPage >= MAX_PAGES && endPage > MAX_PAGES && !(limit && all.length >= limit);
+  return finish(all, limit, capped);
 }
 
-function finish(items: Row[], limit?: number): Row[] {
-  return limit && items.length > limit ? items.slice(0, limit) : items;
+function finish(items: Row[], limit: number | undefined, capped: boolean): PagedItems {
+  return { items: limit && items.length > limit ? items.slice(0, limit) : items, capped };
 }
 
 /** Sequential cursor pagination: each call depends on the previous next_cursor. */
@@ -309,12 +325,12 @@ async function fetchCursorPages(
   toolDef: ToolDefinition,
   body: Record<string, unknown>,
   limit?: number
-): Promise<Row[]> {
+): Promise<PagedItems> {
   const all: Row[] = [];
   const byBatches = Boolean(body.byBatches);
   let lastId: unknown;
   let lastBatchId: unknown;
-  while (true) {
+  for (let page = 1; ; page++) {
     const params: Record<string, unknown> = {
       ...body,
       limit: PAGE_SIZE,
@@ -329,12 +345,13 @@ async function fetchCursorPages(
     );
     const items = (getListItems(response)?.items ?? []) as Row[];
     all.push(...items);
-    if (limit && all.length >= limit) return all.slice(0, limit);
+    if (limit && all.length >= limit) return { items: all.slice(0, limit), capped: false };
 
     const data = (response as { data?: Record<string, unknown> } | null)?.data ?? {};
     lastId = data.next_cursor;
     lastBatchId = data.next_cursor_batch_id;
-    if (!lastId || items.length < PAGE_SIZE) return all;
+    if (!lastId || items.length < PAGE_SIZE) return { items: all, capped: false };
+    if (page >= MAX_PAGES) return { items: all, capped: true };
   }
 }
 
@@ -417,10 +434,11 @@ function createFetchAllTool(
       const rawFilters = (params.filters ?? {}) as Record<string, unknown>;
       const { serverFilters, clientFilters } = splitFilters(rawFilters);
       const hasClientFilters = Object.keys(clientFilters).length > 0;
-      // Effective limit accounts for skip: fetch skip+limit items, then slice.
+      // Effective limit accounts for skip: fetch skip+limit+1 items (the extra
+      // one only proves hasMore and is never returned), then slice.
       // With client-side filters we can't pre-limit the API fetch because the
       // server returns unfiltered pages — we have to paginate fully then filter.
-      const fetchLimit = limit && !hasClientFilters ? skip + limit : undefined;
+      const fetchLimit = limit && !hasClientFilters ? skip + limit + 1 : undefined;
 
       const toolDef = toolMap.get(toolName);
       if (!toolDef) {
@@ -433,18 +451,18 @@ function createFetchAllTool(
       if (readToolDef) assertReadOp(readToolName, readToolDef);
 
       let allItems: Array<Record<string, unknown>> = [];
+      let capped = false;
       const paginationType = toolDef.metadata.paginationType;
 
       if (paginationType === "offset") {
-        allItems = await fetchOffsetPages(client, toolDef, serverFilters, {
+        ({ items: allItems, capped } = await fetchOffsetPages(client, toolDef, serverFilters, {
           pageConcurrency: clampPageConcurrency(params.pageConcurrency),
           limit: fetchLimit,
-        });
+        }));
       } else if (paginationType === "cursor") {
-        allItems = await fetchCursorPages(client, toolDef, serverFilters, fetchLimit);
+        ({ items: allItems, capped } = await fetchCursorPages(client, toolDef, serverFilters, fetchLimit));
       } else if (paginationType === "page") {
-        let page = 1;
-        while (true) {
+        for (let page = 1; ; page++) {
           const requestParams: Record<string, unknown> = {
             ...serverFilters,
             page,
@@ -470,7 +488,10 @@ function createFetchAllTool(
             break;
           }
 
-          page++;
+          if (page >= MAX_PAGES) {
+            capped = true;
+            break;
+          }
         }
       } else {
         // paginationType === "none" — single request
@@ -496,16 +517,17 @@ function createFetchAllTool(
         allItems = allItems.filter((item) => matchesClientFilters(item, clientFilters));
       }
 
-      // Apply skip — slice off the first `skip` items
+      // Apply skip — slice off the first `skip` items — then trim to limit
+      // (drops the hasMore probe item, or the client-filtered surplus).
       const totalFetched = allItems.length;
       if (skip > 0) {
         allItems = allItems.slice(skip);
       }
-
-      // When client filters were applied we didn't pre-limit the API fetch; trim now.
-      if (hasClientFilters && limit && allItems.length > limit) {
+      if (limit && allItems.length > limit) {
         allItems = allItems.slice(0, limit);
       }
+      const hasMore = capped || (limit ? totalFetched > skip + limit : false);
+      const warning = capped ? { _warning: PAGE_CAP_WARNING } : {};
 
       // Enrich: call the read endpoint for each item
       if (enrich && allItems.length > 0) {
@@ -527,18 +549,20 @@ function createFetchAllTool(
         );
 
         return {
+          ...warning,
           items: project(enrichedItems as Array<Record<string, unknown>>, fields, light),
           count: enrichedItems.length,
           skip,
-          hasMore: totalFetched > skip + enrichedItems.length,
+          hasMore,
         };
       }
 
       return {
+        ...warning,
         items: project(allItems, fields, light),
         count: allItems.length,
         skip,
-        hasMore: totalFetched > skip + allItems.length,
+        hasMore,
       };
     },
   };

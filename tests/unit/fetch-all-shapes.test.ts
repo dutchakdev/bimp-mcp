@@ -30,6 +30,8 @@ const rowsTool = def("bimp_writeOffOfInventories_readList", "/org2/writeOffOfInv
 const arrayTool = def("bimp_nomenclature_readList", "/org2/nomenclature/api-readList", "offset", "array");
 const cursorTool = def("bimp_inventory_cursor", "/org2/inventory/api-cursor", "cursor", "items");
 const movementsTool = def("bimp_inventory_readMovements", "/org2/inventory/api-readMovements", "offset", "array");
+const pageTool = def("bimp_inventory_readList", "/org2/inventory/api-readList", "page", "array");
+const noneTool = def("bimp_currency_readList", "/org2/currency/api-readList", "none", "array");
 
 const mk = (n: number, start = 0) =>
   Array.from({ length: n }, (_, i) => ({ uuid: `u${start + i}`, idx: start + i }));
@@ -42,7 +44,7 @@ describe("bimp_fetch_all list shapes", () => {
     request = vi.fn();
     const client = { request } as unknown as BimpClient;
     const map = new Map<string, ToolDefinition>();
-    for (const t of [rowsTool, arrayTool, cursorTool, movementsTool]) map.set(t.name, t);
+    for (const t of [rowsTool, arrayTool, cursorTool, movementsTool, pageTool, noneTool]) map.set(t.name, t);
     fetchAll = createUtilityTools(client, map).find((t) => t.name === "bimp_fetch_all")!;
   });
 
@@ -113,6 +115,90 @@ describe("bimp_fetch_all list shapes", () => {
     expect(res.items).toHaveLength(110);
     expect(res.items[109].idx).toBe(109);
     expect(request).toHaveBeenCalledTimes(4); // one window only
+  });
+
+  describe("hasMore with limit (I5)", () => {
+    const data = mk(300);
+    beforeEach(() => {
+      request.mockImplementation(async (_m: string, _p: string, body: { pagination: { offset: number } }) => ({
+        data: data.slice(body.pagination.offset, body.pagination.offset + 100),
+      }));
+    });
+    type Res = { items: Array<{ idx: number }>; count: number; hasMore: boolean };
+
+    it("limit 50 of 300 rows: hasMore true, the probe item is never returned", async () => {
+      const res = (await fetchAll.handler({ tool: arrayTool.name, limit: 50 })) as Res;
+      expect(res.hasMore).toBe(true);
+      expect(res.count).toBe(50);
+      expect(res.items.map((i) => i.idx)).toEqual(Array.from({ length: 50 }, (_, i) => i));
+    });
+
+    it("limit 50 skip 50: hasMore true", async () => {
+      const res = (await fetchAll.handler({ tool: arrayTool.name, limit: 50, skip: 50 })) as Res;
+      expect(res.hasMore).toBe(true);
+      expect(res.items.map((i) => i.idx)).toEqual(Array.from({ length: 50 }, (_, i) => 50 + i));
+    });
+
+    it("limit 50 skip 250: hasMore false", async () => {
+      const res = (await fetchAll.handler({ tool: arrayTool.name, limit: 50, skip: 250 })) as Res;
+      expect(res.hasMore).toBe(false);
+      expect(res.items.map((i) => i.idx)).toEqual(Array.from({ length: 50 }, (_, i) => 250 + i));
+    });
+
+    it("limit equal to the remaining rows: hasMore false", async () => {
+      const res = (await fetchAll.handler({ tool: arrayTool.name, limit: 300 })) as Res;
+      expect(res.hasMore).toBe(false);
+      expect(res.count).toBe(300);
+    });
+  });
+
+  describe("page cap (H1)", () => {
+    const fullPage = mk(100);
+    type Res = { items: unknown[]; count: number; hasMore: boolean; _warning?: string };
+    const runaway = () => {
+      if (request.mock.calls.length > 1050) throw new Error("runaway pager");
+    };
+
+    it("offset pager stops at 1000 pages with hasMore and a warning", async () => {
+      request.mockImplementation(async () => {
+        runaway();
+        return { data: fullPage };
+      });
+      const res = (await fetchAll.handler({ tool: arrayTool.name, pageConcurrency: 8 })) as Res;
+      expect(request).toHaveBeenCalledTimes(1000);
+      expect(res.items).toHaveLength(100_000);
+      expect(res.hasMore).toBe(true);
+      expect(res._warning).toContain("1000 pages");
+    });
+
+    it("cursor pager stops at 1000 pages with hasMore and a warning", async () => {
+      request.mockImplementation(async () => {
+        runaway();
+        return { data: { items: fullPage, next_cursor: "c" } };
+      });
+      const res = (await fetchAll.handler({ tool: cursorTool.name })) as Res;
+      expect(request).toHaveBeenCalledTimes(1000);
+      expect(res.hasMore).toBe(true);
+      expect(res._warning).toContain("1000 pages");
+    });
+
+    it("page pager stops at 1000 pages with hasMore and a warning", async () => {
+      request.mockImplementation(async () => {
+        runaway();
+        return { data: fullPage };
+      });
+      const res = (await fetchAll.handler({ tool: pageTool.name })) as Res;
+      expect(request).toHaveBeenCalledTimes(1000);
+      expect(res.hasMore).toBe(true);
+      expect(res._warning).toContain("1000 pages");
+    });
+
+    it("no warning when the data ends before the cap", async () => {
+      request.mockResolvedValueOnce({ data: mk(100) }).mockResolvedValueOnce({ data: mk(5, 100) });
+      const res = (await fetchAll.handler({ tool: arrayTool.name, pageConcurrency: 1 })) as Res;
+      expect(res.hasMore).toBe(false);
+      expect(res).not.toHaveProperty("_warning");
+    });
   });
 
   it("required body fields flow through filters", async () => {

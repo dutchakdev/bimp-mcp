@@ -215,4 +215,44 @@ describe("inventory turnovers tool", () => {
     expect(out.meta).toMatchObject({ sourceRows: 102, pages: 2, returned: 5 });
     expect(out.totals.qty.sale).toBe(51);
   });
+
+  it("clamps limit to 1000 (I1)", async () => {
+    const mk = (i: number) => ({
+      warehouse: { uuid: "w1", name: "W1" },
+      nomenclature: { uuid: `n${i}`, name: `N${i}` },
+      quantity: { sale: 1 },
+      cost: {},
+    });
+    const all = Array.from({ length: 1200 }, (_, i) => mk(i));
+    const { tool } = setup((offset) => all.slice(offset, offset + 100));
+    const out = (await tool.handler({ dateFrom: "2026-11-01", dateTo: "2026-11-30", limit: 5000 })) as any;
+    expect(out.rows).toHaveLength(1000);
+    expect(out.meta.returned).toBe(1000);
+    expect(out.totals.qty.sale).toBe(1200);
+  });
+
+  it("puts period, groupBy, totals and meta before rows (I1)", async () => {
+    const { tool } = setup([[]]);
+    const out = (await tool.handler({ dateFrom: "2026-11-01", dateTo: "2026-11-30" })) as Record<string, unknown>;
+    expect(Object.keys(out)).toEqual(["period", "groupBy", "totals", "meta", "rows"]);
+  });
+
+  it("stops at the 1000-page cap and warns (H1)", async () => {
+    const page = Array.from({ length: 100 }, (_, i) => ({
+      warehouse: { uuid: "w1", name: "W1" },
+      nomenclature: { uuid: `n${i}`, name: `N${i}` },
+      quantity: { sale: 1 },
+      cost: {},
+    }));
+    let calls = 0;
+    const { tool, request } = setup(() => {
+      calls++;
+      if (calls > 1050) throw new Error("runaway pager");
+      return page;
+    });
+    const out = (await tool.handler({ dateFrom: "2026-11-01", dateTo: "2026-11-30", pageConcurrency: 8 })) as any;
+    expect(request).toHaveBeenCalledTimes(1000);
+    expect(out.meta.pages).toBe(1000);
+    expect(out._warning).toContain("1000 pages");
+  });
 });

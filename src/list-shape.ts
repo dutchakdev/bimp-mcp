@@ -11,8 +11,9 @@ export interface ListLocation {
 }
 
 /**
- * Locate the list inside a BIMP/tool result: `items`, `data`, `data.rows`
- * or `data.items`. Returns null when the result has no list.
+ * Locate the list inside a BIMP/tool result: `items`, `data`, `data.rows`,
+ * `data.items`, then a top-level `rows` (tool outputs such as
+ * bimp_inventory_turnovers). Returns null when the result has no list.
  */
 export function getListItems(result: unknown): ListLocation | null {
   if (!isObj(result)) return null;
@@ -42,6 +43,13 @@ export function getListItems(result: unknown): ListLocation | null {
         };
       }
     }
+  }
+
+  if (Array.isArray(result.rows)) {
+    return {
+      items: result.rows,
+      replace: (items) => ({ ...result, rows: items }),
+    };
   }
 
   return null;

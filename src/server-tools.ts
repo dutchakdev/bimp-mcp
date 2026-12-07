@@ -62,26 +62,54 @@ const SWITCH_ANNOTATIONS = { readOnlyHint: false, destructiveHint: false };
 
 // --- output ---------------------------------------------------------------
 
-/** Compact JSON; on overflow, truncates the located list and reports `_truncated`. */
-export function formatResult(result: unknown, maxSize: number = MAX_RESPONSE_SIZE): string {
+/** Tells the caller how to get the rest after a truncation; gets the returned item count. */
+export type TruncationHint = (returned: number) => string;
+
+const NEUTRAL_HINT: TruncationHint = () =>
+  "Narrow the request (filters, smaller pages or fewer fields) to get the rest.";
+
+/** Tool-aware truncation hints. Generated ops (bimp_api, bimp_api_write, direct names) use `bimp_api`. */
+export const TRUNCATION_HINTS: Record<string, TruncationHint> = {
+  bimp_api: (n) =>
+    `Lower params.pagination.count (e.g. count=${n}) and page with params.pagination.offset, ` +
+    "or use fields/light to shrink each item.",
+  bimp_fetch_all: (n) =>
+    `Re-call with limit=${n} and iterate with skip (skip=0, then skip=${n}, ...), ` +
+    "or use fields/light to shrink each item.",
+  bimp_inventory_turnovers: (n) =>
+    `Lower limit (e.g. limit=${n}) or use a coarser groupBy ` +
+    "(nomenclature_warehouse -> nomenclature -> warehouse).",
+};
+
+/**
+ * Compact JSON; on overflow, truncates the located list and reports `_truncated`
+ * with `hint` (neutral by default). Sibling keys are kept; a top-level numeric
+ * `count` becomes the returned length and a top-level `hasMore` becomes true.
+ */
+export function formatResult(
+  result: unknown,
+  maxSize: number = MAX_RESPONSE_SIZE,
+  hint: TruncationHint = NEUTRAL_HINT
+): string {
   const json = JSON.stringify(result) ?? "null";
   if (json.length <= maxSize) return json;
 
   const list = getListItems(result);
   if (list) {
     const total = list.items.length;
-    const build = (n: number) =>
-      JSON.stringify({
-        ...(list.replace(list.items.slice(0, n)) as Record<string, unknown>),
+    const build = (n: number) => {
+      const out = list.replace(list.items.slice(0, n)) as Record<string, unknown>;
+      if (typeof out.count === "number") out.count = n;
+      if (typeof out.hasMore === "boolean") out.hasMore = true;
+      return JSON.stringify({
+        ...out,
         _truncated: {
           total,
           returned: n,
-          message:
-            `Response truncated: showing ${n} of ${total} items. ` +
-            `Re-call with limit=${n} and iterate with skip (skip=0, then skip=${n}, ...), ` +
-            "or use fields/light to shrink each item.",
+          message: `Response truncated: showing ${n} of ${total} items. ${hint(n)}`,
         },
       });
+    };
 
     let lo = 0;
     let hi = total;
@@ -363,7 +391,7 @@ async function executeOp(
       result = list.replace(project(list.items as Array<Record<string, unknown>>, fields, light));
     }
   }
-  return text(formatResult(result));
+  return text(formatResult(result, MAX_RESPONSE_SIZE, TRUNCATION_HINTS.bimp_api));
 }
 
 export async function handleToolCall(
@@ -391,7 +419,7 @@ export async function handleToolCall(
     const utility = ctx.utilities.find((t) => t.name === name);
     if (utility) {
       if (utility.access !== "read" && ctx.readOnly) return text(READ_ONLY_COPY, true);
-      return text(formatResult(await utility.handler(args)));
+      return text(formatResult(await utility.handler(args), MAX_RESPONSE_SIZE, TRUNCATION_HINTS[utility.name]));
     }
 
     if (name === "bimp_api" || name === "bimp_api_write") {

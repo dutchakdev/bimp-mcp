@@ -160,6 +160,27 @@ describe("bimp_fetch_all", () => {
     expect(result.items[0]).toHaveProperty("fullField", "yes");
     expect(result.count).toBe(2);
   });
+
+  it("enrich with limit reads only the returned items and reports hasMore (I5)", async () => {
+    const mockRequest = client.request as ReturnType<typeof vi.fn>;
+    mockRequest.mockImplementation(async (_m: string, path: string, body: { uuid?: string }) =>
+      path.endsWith("api-readList")
+        ? { success: true, data: [{ uuid: "u1" }, { uuid: "u2" }, { uuid: "u3" }] }
+        : { success: true, data: { uuid: body.uuid, fullField: "yes" } }
+    );
+
+    const result = (await getFetchAll().handler({
+      tool: "bimp_nomenclature_readList",
+      enrich: true,
+      limit: 2,
+    })) as { items: Array<{ uuid: string }>; count: number; hasMore: boolean };
+
+    expect(result.items.map((i) => i.uuid)).toEqual(["u1", "u2"]);
+    expect(result.count).toBe(2);
+    expect(result.hasMore).toBe(true);
+    const reads = mockRequest.mock.calls.filter((c) => String(c[1]).endsWith("api-read"));
+    expect(reads.map((c) => c[2].uuid)).toEqual(["u1", "u2"]);
+  });
 });
 
 describe("bimp_fetch_all client-side filters", () => {
