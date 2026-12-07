@@ -25,9 +25,9 @@
 
 ## Features
 
-- **~135 operations from the OpenAPI 3.1 spec** exposed through `bimp_api` (read) and `bimp_api_write` (write) — edit `bimp-api.json`, restart, done
+- **251 operations (139 read, 112 write)** generated from the OpenAPI 3.1 spec and exposed through `bimp_api` (read), `bimp_api_write` (write) and `bimp_api_schema` (parameter discovery) — 15 tools in total; private operations live in `bimp-api.overlay.json`, upstream updates come from `npm run spec:sync`
 - **Read-only mode** (`BIMP_MCP_READ_ONLY=true`) and tool annotations so clients can auto-approve reads and gate writes
-- **Utility tools** for bulk operations & analytics: `bimp_fetch_all` (with `fields`/`light` projection), `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle`, `bimp_sales_aggregate`
+- **Utility tools** for bulk operations & analytics: `bimp_fetch_all` (with `fields`/`light` projection), `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle`, `bimp_sales_aggregate`, `bimp_inventory_turnovers`, `bimp_priceList_syncPrices`
 - **6 MCP prompts** with ERP domain context, workflow guides, and data analysis patterns
 - **Auto-authentication** — direct login or service auth broker, transparent token refresh on 401
 - **Optional JSONL telemetry (off by default)** — opt in by setting `BIMP_MCP_LOG_FILE` to record every API call (latency, bytes, status)
@@ -97,7 +97,7 @@ Add to `claude_desktop_config.json` (Claude Desktop) or equivalent:
 
 ## Tools
 
-Generated operations (~135, from `bimp-api.json`, named `bimp_{entity}_{action}`) are not listed one by one. They are reached through three meta tools. Every operation is classified `read` or `write`: GET, `read*` actions and `primeCost`/`list`/`cursor`/`components`/`download` are reads; everything else is a write.
+Generated operations (251, from `bimp-api.json` plus `bimp-api.overlay.json`, named `bimp_{entity}_{action}`) are not listed one by one. They are reached through three meta tools. The default (split) mode lists 15 tools; `BIMP_MCP_WRITE_SPLIT=false` lists 14 and `BIMP_MCP_READ_ONLY=true` lists 11. Every operation is classified `read` or `write`: GET, `read*` actions and `primeCost`/`list`/`cursor`/`components`/`download` are reads; everything else is a write.
 
 ```mermaid
 flowchart LR
@@ -163,7 +163,7 @@ Annotated `destructiveHint: true`, keep them on prompt. Hidden and rejected in r
 | `bimp_api_write` | Call any **write** operation (create, update, cancel, delete, ...). Never retried. |
 | `bimp_bulk_update` | Mass update with batched concurrency. Accepts only `update*` / `upsert` operations. |
 | `bimp_nomenclatures_upsert` | Create or update a product via the extended endpoint. |
-| `bimp_priceList_syncPrices` | Sync price list prices. |
+| `bimp_priceList_syncPrices` | Sync a price list to a target price map: reads existing prices, creates or updates only the missing or different ones. |
 
 `bimp_auth_switchCompany` changes the session company, not ERP data. It is neither read-only nor destructive and stays available in read-only mode.
 
@@ -198,12 +198,12 @@ Writes moved from `bimp_api` to `bimp_api_write`: calling `bimp_api` with a crea
 
 | Prompt | Description |
 |---|---|
-| `bimp_erp_context` | Entity structure, relationships, Ukrainian terminology mapping |
-| `bimp_data_analysis` | Data analysis patterns, pagination quirks, enrichment strategies |
+| `bimp_erp_context` | Entity structure, relationships, Ukrainian terminology mapping, read/write tool split |
+| `bimp_data_analysis` | Data analysis patterns, pagination quirks, enrichment strategies, stock analytics routing |
 | `bimp_bulk_operations` | Mass operation patterns: price updates, bulk edits, imports |
-| `bimp_sales_workflow` | Sales process: order, realization, payment, returns |
+| `bimp_sales_workflow` | Sales process: order, realization, payment, returns, cancels |
 | `bimp_production_workflow` | Production: specification, order, assembly, material write-offs |
-| `bimp_procurement_workflow` | Procurement: supplier invoice, purchase invoice, contracts |
+| `bimp_procurement_workflow` | Procurement: supplier invoice, purchase invoice, supplier payments and returns, contracts |
 
 ## Telemetry
 

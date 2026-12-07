@@ -26,9 +26,16 @@ Organization
   |     +-- Contract (terms, currency, price list)
   |
   +-- Sales: Order -> SalesInvoice -> CustomerPayment
-  +-- Procurement: SupplierInvoice -> PurchaseInvoice
+  |         (returns: customer-inventories-return, refundToCustomer)
+  +-- Procurement: SupplierInvoice -> PurchaseInvoice -> paymentToSupplier
+  |         (returns: refundSupplier = goods, refundFromSupplier = money)
+  +-- Supplier catalog: counterpartyNomenclature (products per supplier)
   +-- Production: Specification -> ProductionOrder -> ProductionAssembly
-  +-- Inventory: Movement, Write-off
+  +-- Inventory: Movement, Write-off, inventoryPosting, party (batches)
+  +-- Finance: financing-balance (read-only), interaccountTransfer, otherIncome,
+  |            additionalSpendings, enteringOpeningBalances, loans / investments
+  +-- Production extras: production-task
+  +-- Integration: webhook (+ webhooks/destinations), api-saveExternalId
 ```
 
 ## Full Production Chain
@@ -56,6 +63,12 @@ Counterparty (supplier)
 | Прихідна накладна | Purchase Invoice | purchaseInvoice |
 | Виробничий наказ | Production Order | production-order |
 | Склад | Warehouse | warehouse |
+| Оплата постачальнику | Payment to Supplier | paymentToSupplier |
+| Повернення постачальнику | Supplier Return (goods) | refundSupplier |
+| Повернення коштів від постачальника | Refund from Supplier (money) | refundFromSupplier |
+| Оприбуткування | Inventory Posting | inventoryPosting |
+| Партія | Party (batch) | party |
+| Виробниче завдання | Production Task | production-task |
 | Залишки | Inventory | inventory |
 
 ## Key API Behaviors
@@ -66,7 +79,12 @@ Counterparty (supplier)
 4. **All mutations are POST** — even updates and deletes.
 5. **UUID is the primary key** for all entities.
 6. **`access-token` header, not `Authorization: Bearer`.** All requests — including `api-selectCompany` — authenticate via a header literally named `access-token`. After `api-login` use `accessToken` there; after `api-selectCompany` use `companyAccessToken`.
-7. **`Наименование` is globally unique** across nomenclatures. Collisions on create return 400. Add a suffix (e.g. `Collection`, `Kit`) to disambiguate.
+7. **Reads vs writes.** Reads go through `bimp_api`, writes (including `api-cancel`) through `bimp_api_write`. Use `bimp_api_schema` to discover parameters. Under `BIMP_MCP_READ_ONLY=true` writes are rejected.
+8. **Cancel, don't delete.** Posted documents are reversed with their `api-cancel` operation (`bimp_{entity}_cancel`).
+9. **External IDs.** `api-saveExternalId` (salesInvoice, counterparty, nomenclature, invoiceForCustomerPayment) maps a BIMP record to its id in another system so syncs stay idempotent.
+10. **Three list shapes**: `data[]`, `data{rows,total}`, `data{items,next_cursor}`; `bimp_fetch_all` normalises them.
+11. **Stock questions** (selling, stuck, days of cover): `bimp_inventory_turnovers`. Revenue/ABC/seasonality: `bimp_sales_aggregate`. Avoid `readMovements` for sales: no sale price and about 1 s per page.
+12. **`Наименование` is globally unique** across nomenclatures. Collisions on create return 400. Add a suffix (e.g. `Collection`, `Kit`) to disambiguate.
 
 ## Authentication Flow
 

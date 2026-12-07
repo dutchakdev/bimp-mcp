@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-MCP (Model Context Protocol) server for the BIMP ERP system (bimpsoft.com). Dynamically generates ~135 MCP tools from an OpenAPI spec, plus 5 utility tools for bulk operations and analytics, optional JSONL telemetry, and 6 MCP prompts for ERP context.
+MCP (Model Context Protocol) server for the BIMP ERP system (bimpsoft.com). Generates 251 operations (139 read, 112 write) from an OpenAPI spec (upstream `bimp-api.json` merged with our `bimp-api.overlay.json`). They are reached through meta tools: `bimp_api` (reads), `bimp_api_write` (writes), `bimp_api_schema` (parameter discovery). Default split mode lists 15 tools (14 with `BIMP_MCP_WRITE_SPLIT=false`, 11 with `BIMP_MCP_READ_ONLY=true`). Plus utility/analytics tools, optional JSONL telemetry, and 6 MCP prompts for ERP context.
 
 ## Commands
 
@@ -15,25 +15,37 @@ npm run test:integration    # Integration tests (requires .env)
 npm run test:functional     # Functional E2E tests (requires .env)
 npm run test:all            # All tests
 npm run test:watch          # Unit tests in watch mode
+npm run spec:sync           # Fetch live OpenAPI spec, print diff, overwrite bimp-api.json
+npm run spec:check          # Same diff, no write; exit 1 on drift
 ```
 
 ## Architecture
 
-- **`bimp-api.json`** — OpenAPI 3.1 spec. Source of truth for tool generation. To add a new API endpoint, edit this file and restart the server.
-- **`src/client.ts`** — HTTP client with auto-login (env vars), token refresh on 401, and company switching. All API requests go through `BimpClient.request()`, which also emits telemetry (`logRequest`) and exposes `describeCompany()` for service-mode company context.
-- **`src/request-log.ts`** — Optional JSONL telemetry, **off by default**. `logRequest` appends one line per call only when `BIMP_MCP_LOG_FILE` is set (no-op otherwise, never throws); `summarize`/`summarizeFile` roll up per-endpoint calls/latency/bytes.
-- **`src/tool-generator.ts`** — Parses OpenAPI spec at startup, generates MCP tool definitions. Path `/org2/{entity}/api-{action}` becomes tool `bimp_{entity}_{action}`.
-- **`src/utilities.ts`** — Utility tools: `bimp_fetch_all` (auto-pagination + enrich, plus `fields`/`light` projection via the exported `project()` helper), `bimp_batch_read` (parallel detail reads), `bimp_bulk_update` (mass updates), `bimp_nomenclature_findByArticle`.
+- **`bimp-api.json`** — Upstream OpenAPI 3.1 spec, kept verbatim from `app.bimpsoft.com/docs`. Do not hand-edit; refresh it with `npm run spec:sync`.
+- **`bimp-api.overlay.json`** — Our private operations (each `x-bimp-private`). To add a new private endpoint, edit this file and restart the server. The overlay wins per path + method.
+- **`src/spec-loader.ts`** — `loadSpec` merges upstream + overlay. **`src/spec-sync.ts`** (fetch/extract/merge) and **`src/spec-diff.ts`** (operation and `req:`/`res:` field diff) back **`scripts/sync-spec.ts`**, which runs `spec:sync` / `spec:check`.
+- **`src/server-tools.ts`** — Meta-tool layer: `bimp_api` / `bimp_api_write` / `bimp_api_schema` routing, read/write guards (`BIMP_MCP_WRITE_SPLIT`, `BIMP_MCP_READ_ONLY`), tool annotations, `formatResult` (compact JSON, 80k char cap) and the tool catalog.
+- **`src/errors.ts`** — `BimpApiError`: carries the API's own message and status.
+- **`src/list-shape.ts`** — Detects/extracts the three list shapes (`data[]`, `data{rows,total}`, `data{items,next_cursor}`).
+- **`src/schema-describe.ts`** — Builds the `bimp_api_schema` output (params up to 3 levels, response fields up to 2).
+- **`src/client.ts`** — HTTP client with auto-login (env vars), token refresh on 401, opt-in retry (`{ retry: true }`, reads only), and company switching. All API requests go through `BimpClient.request()`, which also emits telemetry (`logRequest`) and exposes `describeCompany()` for service-mode company context.
+- **`src/request-log.ts`** — Optional JSONL telemetry, **off by default**; secret-like keys are redacted before logging. `logRequest` appends one line per call only when `BIMP_MCP_LOG_FILE` is set (no-op otherwise, never throws); `summarize`/`summarizeFile` roll up per-endpoint calls/latency/bytes.
+- **`src/tool-generator.ts`** — Parses OpenAPI spec at startup, generates MCP tool definitions. Path `/org2/{entity}/api-{action}` becomes operation `bimp_{entity}_{action}`, classified `read` or `write` (GET, `read*`, `primeCost`/`list`/`cursor`/`components`/`download` are reads), with list shape and pagination metadata.
+- **`src/utilities.ts`** — Utility tools: `bimp_fetch_all` (auto-pagination + enrich, plus `fields`/`light` projection via the exported `project()` helper), `bimp_batch_read` (parallel detail reads, reads only), `bimp_bulk_update` (mass `update*`/`upsert` only), `bimp_nomenclature_findByArticle`, `bimp_priceList_syncPrices`.
 - **`src/sales-aggregate.ts`** — Pure analytics core (no I/O): FX normalization, product×month aggregation, ABC classification (cumulative-before-item Pareto), seasonality. Shared by the MCP tool (and any offline analytics script).
 - **`src/sales-aggregate-tool.ts`** — `bimp_sales_aggregate` MCP tool: server-side paginate+enrich+aggregate over a period (modes: matrix/abc/seasonality/all). Registered into the `utilityTools` array in `index.ts`.
+- **`src/inventory-turnovers.ts`** — Pure core for stock analytics (no I/O): groups `readTurnovers` rows, sums quantities and costs in integer minor units, derives `sellThrough` / `daysOfCover` (`deriveStockMetrics`). **`src/inventory-turnovers-tool.ts`** — `bimp_inventory_turnovers` MCP tool: fetches pages concurrently and returns only the aggregate.
 - **`src/nomenclatures-extended.ts`** — Three hardcoded tools for undocumented `/org2/nomenclatures/` endpoints. English↔1C Cyrillic field mapping for planning fields (minStock, maxStock, speedOfDemand, etc.).
 - **`src/prompts.ts`** — Six MCP prompts providing ERP domain context, workflow guides, and data analysis patterns.
-- **`src/index.ts`** — Wires McpServer with prompts (Zod) and low-level handlers for dynamic tools (raw JSON Schema).
+- **`src/index.ts`** — Wires McpServer with prompts (Zod) and low-level handlers (raw JSON Schema); builds the tool list from `server-tools.ts`.
 
 ## Key API Patterns
 
 - **No total count** in paginated responses — pagination stops when `data.length < requested count`
 - **readList returns incomplete data** for many entities (salesInvoice, specification, etc.) — use `enrich: true` in `bimp_fetch_all` or call the `read` endpoint separately
+- **Three list shapes**: `data[]`, `data: { rows, total }`, `data: { items, next_cursor }` — handled by `list-shape.ts`; `bimp_fetch_all` normalises them
+- **Read/write split** — `bimp_api` rejects writes with an error naming `bimp_api_write`; `BIMP_MCP_READ_ONLY=true` rejects writes on every route (direct names and utilities included) before any request
+- **Stock questions** (what sells, what is stuck, days of cover) — use `bimp_inventory_turnovers`, not raw `readTurnovers` (24 pages / 2,354 rows) or `readMovements` (no sale price, ~1 s/page). Revenue/ABC stays on `bimp_sales_aggregate`
 - **Three pagination types**: offset/count (POST, max 100), cursor (GET inventory), page/pageSize (GET inventory)
 - **Auth flow**: login → accessToken → selectCompany → companyAccessToken → all requests
 - **Undocumented API layer** at `/org2/nomenclatures/` (plural, note: different from `/org2/nomenclature/` singular) — exposes planning/accounting fields using 1C-style Cyrillic field names

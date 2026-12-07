@@ -7,9 +7,34 @@ description: Guide for using BIMP MCP tools effectively. Use when you have bimp-
 
 Use this skill when BIMP MCP tools are available to understand tool naming, data fetching patterns, and workflow recipes.
 
+## Tool Surface (v0.7)
+
+The server exposes 15 tools by default (251 generated operations behind them: 139 read, 112 write):
+
+| Tool | Use |
+|------|-----|
+| `bimp_api` | Call any **read** operation: `{ "tool_name": "bimp_specification_readList", "params": {...}, "fields": [...], "light": true }` |
+| `bimp_api_write` | Call any **write** operation (create, update, cancel, delete, upsert). Never retried |
+| `bimp_api_schema` | Discover parameters: `{ "tool_name": "bimp_salesInvoice_create" }` for one operation, `{ "entity": "salesInvoice" }` to list an entity's operations. Metadata only, works in every mode |
+| `bimp_auth_listCompanies`, `bimp_auth_switchCompany` | Company selection |
+| `bimp_fetch_all`, `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle` | Utilities (below) |
+| `bimp_sales_aggregate`, `bimp_inventory_turnovers` | Server-side analytics (below) |
+| `bimp_nomenclatures_read`, `bimp_nomenclatures_readList`, `bimp_nomenclatures_upsert`, `bimp_priceList_syncPrices` | Extended nomenclature and price-list sync |
+
+Workflow: unsure about parameters, call `bimp_api_schema` first, then `bimp_api` (reads) or `bimp_api_write` (writes).
+Do not guess parameter names.
+
+Modes:
+- `BIMP_MCP_READ_ONLY=true` hides `bimp_api_write`, `bimp_bulk_update`, `bimp_nomenclatures_upsert` and `bimp_priceList_syncPrices` (11 tools) and rejects every write with no request sent.
+- `BIMP_MCP_WRITE_SPLIT=false` is the legacy mode (14 tools): no `bimp_api_write`, and `bimp_api` accepts writes.
+- Calling a write operation through `bimp_api` in the default mode returns an error naming `bimp_api_write`.
+- The generated names below (`bimp_salesInvoice_readList`, ...) are the `tool_name` values; they can also still be called directly.
+
+List results come in three shapes (`data[]`, `data{rows,total}`, `data{items,next_cursor}`); `bimp_fetch_all` handles all of them.
+
 ## Tool Naming Convention
 
-All tools follow `bimp_{entity}_{action}`:
+All operations follow `bimp_{entity}_{action}`:
 
 | Action | Description | Example |
 |--------|-------------|---------|
@@ -18,6 +43,7 @@ All tools follow `bimp_{entity}_{action}`:
 | create | Create new | `bimp_nomenclature_create` |
 | update | Update existing | `bimp_nomenclature_update` |
 | delete | Delete by UUID | `bimp_nomenclature_delete` |
+| cancel | Reverse a posted document | `bimp_salesInvoice_cancel` |
 | readStatuses | Get available statuses | `bimp_salesInvoice_readStatuses` |
 | updateStatus | Change status | `bimp_salesInvoice_updateStatus` |
 
@@ -58,7 +84,7 @@ Read multiple items by UUID in parallel.
 ```
 
 ### bimp_bulk_update
-Update multiple items in parallel. Works for create too.
+Update multiple items in parallel. Accepts only `update*` / `upsert` operations; `create`, `cancel` and `delete` are rejected before any request (use `bimp_api_write` for those). Not available in read-only mode.
 
 ```json
 {
@@ -85,6 +111,18 @@ instead of fetching every invoice through the agent.
 A/B/C classes) · `seasonality` (adds seasonal shares + main seasons) · `all` (default).
 Posted documents only. FX is normalised to UAH (static fallback; non-UAH share can be
 large for export-heavy data — interpret cross-currency ABC with care).
+
+### bimp_inventory_turnovers
+Server-side stock analytics over `dateFrom`..`dateTo` (`YYYY-MM-DD`). Use it for stock questions: what is selling, what is stuck, days of cover. Returns per nomenclature (or warehouse) quantities, `costMinor`, `sellThrough` and `daysOfCover`, so raw `readTurnovers` rows (thousands, dozens of pages) never reach the agent.
+
+```json
+{ "dateFrom": "2026-10-01", "dateTo": "2026-10-31", "groupBy": "nomenclature", "sortBy": "sale", "limit": 50 }
+```
+
+Do not rebuild sales analytics on `readMovements`: it carries cost but no sale price and pages slowly (5,016 rows over 51 sequential pages took about 50 s). Use `bimp_sales_aggregate` for revenue. Cost is indicative only (see `meta.costNote`).
+
+### bimp_priceList_syncPrices
+Syncs a price list to a target map: reads existing prices, then creates or updates only the missing or different ones. A write tool, hidden in read-only mode.
 
 ### Shrinking large readList pages
 `bimp_fetch_all` accepts `fields: [...]` (project to chosen top-level keys) and
@@ -214,4 +252,7 @@ into an offline script.
 - Filter by period with `periodable: [start, end]` in ISO format
 - Counterparties can be both customer (`isCustomer`) and supplier (`isSupplier`)
 - Documents use `EntryStatus: 0` (Draft) / `EntryStatus: 1` (Posted)
-- Set `BIMP_MCP_LOG_FILE` to capture per-call telemetry (latency, bytes) when diagnosing slow workflows
+- Stock questions: `bimp_inventory_turnovers`; revenue/ABC/seasonality: `bimp_sales_aggregate`
+- Writes need `bimp_api_write`; check parameters with `bimp_api_schema` first
+- Set `BIMP_MCP_LOG_FILE` to capture per-call telemetry (latency, bytes) when diagnosing slow workflows; secret-like keys are redacted
+- New private operations go into `bimp-api.overlay.json`; upstream spec updates come from `npm run spec:sync`

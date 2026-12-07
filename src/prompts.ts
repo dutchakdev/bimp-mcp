@@ -41,15 +41,22 @@ BIMP is a Ukrainian cloud ERP for SMBs. Key entities and their API names:
 ### Procurement Flow
 - **Supplier Invoice** (invoiceForSupplierPayment) — invoice for payment to supplier
 - **Purchase Invoice** (purchaseInvoice) — incoming goods document, contains products array
+- **Payment to Supplier** (paymentToSupplier) — money paid to a supplier
+- **Supplier Return** (refundSupplier) — goods returned to a supplier (counterpart of customer-inventories-return)
+- **Refund from Supplier** (refundFromSupplier) — money received back from a supplier (counterpart of refundToCustomer)
+- **Supplier Nomenclature** (counterpartyNomenclature) — which products a supplier delivers; readList is per product (nomenclature)
 
 ### Production Flow
 - **Production Order** (production-order) — manufacturing order with products to produce and materials to consume
 - **Production Assembly** (production-assembly) — assembly/production execution record
+- **Production Task** (production-task) — shop-floor task for production work (read, readList, create, update)
 
 ### Inventory
 - **Inventory** (inventory) — stock balances per warehouse (GET endpoints with page/cursor pagination)
 - **Movement** (movementOfInventories) — transfer between warehouses
 - **Write-off** (writeOffOfInventories) — inventory write-off/disposal
+- **Inventory Posting** (inventoryPosting) — posting of surplus goods found in stock (opposite of write-off)
+- **Party** (party) — stock batches (lots) of a nomenclature item; readList takes the nomenclature GUID. Nomenclature batch endpoints are separate (nomenclature/api-readBatch, api-readBatches, api-createBatch)
 
 ### Finance
 - **Currency** (currency) — currencies with codes
@@ -60,6 +67,12 @@ BIMP is a Ukrainian cloud ERP for SMBs. Key entities and their API names:
 - **Expense Items** (expenseItems) — expense categories
 - **Other Expenses** (otherExpenses) — general expense documents
 - **Expense Request** (expenseRequest) — request for funds with approval workflow
+- **Financing Balance** (financing-balance) — read-only balances by bank accounts and cash registers
+- **Entering Opening Balances** (enteringOpeningBalances) — documents that load opening balances
+- **Additional Spendings** (additionalSpendings) — extra costs booked against documents
+- **Inter-account Transfer** (interaccountTransfer) — money moved between own bank accounts / cash registers
+- **Loans and Investments** (loanObtainment, loanRepayment, investmentObtainment, investmentRepayment) — financing documents
+- **Other Income** (otherIncome) — income that is not a sale
 
 ### Organization
 - **Organization** (organization) — legal entities
@@ -68,6 +81,17 @@ BIMP is a Ukrainian cloud ERP for SMBs. Key entities and their API names:
 - **Contract** (contract) — contracts with counterparties, types, and statuses
 - **Project** (project) — project tracking
 - **Price List** (priceList) — price lists with per-product prices
+
+### Integration
+- **Webhooks** (webhook, webhooks/destinations) — event subscriptions: webhook has readList/read/upsert/delete; destinations have list/upsert/delete. Secrets and headers you send are stored by BIMP, never echo them back to the user
+- **External-ID mapping** (saveExternalId) — \`api-saveExternalId\` on salesInvoice, counterparty, nomenclature and invoiceForCustomerPayment links a BIMP record to its id in an outside system (e.g. a web shop) so later syncs find it again
+
+## Calling Tools: Read/Write Split
+
+- Reads go through **bimp_api** (\`tool_name\`, \`params\`, optional \`fields\`/\`light\` to shrink lists). It rejects write operations.
+- Writes (create, update, cancel, delete, upsert) go through **bimp_api_write**. The server may run with BIMP_MCP_READ_ONLY=true, in which case writes are unavailable and no request is sent.
+- Not sure which parameters an operation takes? Call **bimp_api_schema** with \`tool_name\` (one operation) or \`entity\` (all its operations). It only returns metadata, so it is safe in every mode.
+- Documents are cancelled with \`api-cancel\` operations (bimp_{entity}_cancel), not deleted.
 
 ## Ukrainian Terminology Mapping
 
@@ -94,6 +118,14 @@ BIMP is a Ukrainian cloud ERP for SMBs. Key entities and their API names:
 | Прайс-лист | Price List | priceList |
 | Співробітник | Employee | employee |
 | Договір | Contract | contract |
+| Оплата постачальнику | Payment to Supplier | paymentToSupplier |
+| Повернення постачальнику | Supplier Return | refundSupplier |
+| Повернення коштів від постачальника | Refund from Supplier | refundFromSupplier |
+| Оприбуткування (інвентаризація) | Inventory Posting | inventoryPosting |
+| Партія | Party (batch) | party |
+| Виробниче завдання | Production Task | production-task |
+| Вхідні залишки | Entering Opening Balances | enteringOpeningBalances |
+| Переказ між рахунками | Inter-account Transfer | interaccountTransfer |
 
 ## Important API Behavior
 
@@ -101,6 +133,7 @@ BIMP is a Ukrainian cloud ERP for SMBs. Key entities and their API names:
 2. **No total count** in paginated responses. The only way to know you've reached the end is when data.length < requested count.
 3. **Max page size is 100** for offset/count pagination.
 4. **Three pagination types**: offset/count (most POST endpoints), cursor (inventory), page/pageSize (inventory GET).
+5. **Three list shapes**: \`data[]\`, \`data: { rows, total }\`, \`data: { items, next_cursor }\`. bimp_fetch_all handles all of them; \`bimp_api_schema\` reports the shape as \`listShape\`.
 
 ## Planning & Accounting Fields (Extended API)
 
@@ -147,9 +180,14 @@ Use the \`bimp_nomenclatures_read\`, \`bimp_nomenclatures_upsert\`, and \`bimp_n
 3. Aggregate by date/counterparty/product as needed
 
 ### Inventory Analysis
-1. Use bimp_inventory_readList (GET endpoint with page/pageSize pagination) for current stock
-2. Or use bimp_nomenclature_readStocks for stock per nomenclature
+1. For stock questions over a period (what sells, what is stuck, days of cover) use **bimp_inventory_turnovers** with dateFrom/dateTo. It aggregates inventory/api-readTurnovers server-side and returns per-product quantities, costMinor, sellThrough and daysOfCover.
+2. For current stock only, use bimp_inventory_readList (GET endpoint with page/pageSize pagination) or bimp_nomenclature_readStocks
 3. Cross-reference with specifications to check material availability for production
+
+### Why not raw turnovers or movements
+- Raw readTurnovers is heavy: in Nov 2026 one company returned 2,354 rows over 24 pages in about 24 s, too large for a single tool result. bimp_inventory_turnovers fetches pages in parallel and returns only the aggregate.
+- readMovements does **not** beat the sales path. For documentTypes=[salesInvoice] it returned 5,016 rows over 51 sequential pages (about 50 s, roughly 1 s per page and rising with offset) and carries cost but no sale price. For sales revenue, ABC and seasonality use **bimp_sales_aggregate** (146 invoices took 148 calls, 8 in parallel). Reserve readMovements (via bimp_fetch_all with filters={ period: [from, to], documentTypes: [...] }) for questions about individual stock movements.
+- Cost values are accounting totals per row and can be placeholders where prime cost is not maintained; treat them as indicative.
 
 ### Production Planning
 1. Fetch production orders: bimp_fetch_all with tool=bimp_production_order_readList, enrich=true
@@ -174,6 +212,7 @@ Use the \`bimp_nomenclatures_read\`, \`bimp_nomenclatures_upsert\`, and \`bimp_n
 1. Fetch all nomenclature: bimp_fetch_all tool=bimp_nomenclature_readList
 2. Calculate new prices
 3. Use bimp_priceList_updatePrice or bimp_bulk_update tool=bimp_priceList_updatePrice for each item
+4. To make a whole price list match a target map, use bimp_priceList_syncPrices: it reads the existing prices and creates or updates only the missing or different ones
 
 ## Mass Product Update
 1. Fetch products: bimp_fetch_all tool=bimp_nomenclature_readList with filters
@@ -182,14 +221,13 @@ Use the \`bimp_nomenclatures_read\`, \`bimp_nomenclatures_upsert\`, and \`bimp_n
 
 ## Batch Import
 1. Prepare data as array of objects
-2. For each entity type, use the create endpoint
-3. Example: bimp_bulk_update tool=bimp_nomenclature_create items=[{name, article, ...}]
-   Note: bulk_update works for create too — it just calls the tool for each item
+2. bimp_bulk_update accepts only update* and upsert operations; it rejects create, cancel and delete before any request is sent
+3. To create many records, call bimp_api_write with the create operation once per record (bimp_{entity}_create). Test with a small batch first
 
 ## Counterparty Bulk Edit
 1. Fetch: bimp_fetch_all tool=bimp_counterparty_readList
 2. Filter by type (isCustomer, isSupplier), status, or name
-3. Update: bimp_bulk_update tool=bimp_counterparty_insert (counterparty uses insert for updates)
+3. Update: bimp_bulk_update tool=bimp_counterparty_update items=[{uuid, ...fields}]
 
 ## Best Practices
 - Always check the errors array after bulk operations
@@ -219,13 +257,14 @@ Use the \`bimp_nomenclatures_read\`, \`bimp_nomenclatures_upsert\`, and \`bimp_n
 - Create: bimp_salesInvoice_create (link to order via orderUuid)
 - Contains: products shipped, warehouse, VAT, price list
 - Has EntryStatus: Draft (0) or Posted (1)
+- Cancel: bimp_salesInvoice_cancel (api-cancel) instead of deleting a posted document
 - List by order: bimp_salesInvoice_readList with filter orderUuid
 
 ### 3. Customer Payment (customerPayment)
 - Create: bimp_customerPayment_create (link to order)
 - Contains: amount, currency, payment details
 - Has status workflow: bimp_customerPayment_readStatuses
-- Cancel: bimp_customerPayment_cancel
+- Cancel: bimp_customerPayment_cancel (api-cancel)
 - Filter by order: bimp_customerPayment_readList with orders=[orderUuid]
 
 ## Returns and Refunds
@@ -237,7 +276,13 @@ Use the \`bimp_nomenclatures_read\`, \`bimp_nomenclatures_upsert\`, and \`bimp_n
 ### Refund (refundToCustomer)
 - Create: bimp_refundToCustomer_create
 - Returns money to customer
-- Has EntryStatus: Draft (0) or Posted (1)`,
+- Has EntryStatus: Draft (0) or Posted (1)
+
+## Cancelling Documents
+Posted documents are reversed with their \`api-cancel\` operation (bimp_{entity}_cancel), available for salesInvoice, invoiceForCustomerPayment, customerPayment, customer-inventories-return and others. Cancels are writes, so call them through bimp_api_write.
+
+## External Systems
+After syncing an order or invoice to a web shop or other system, record the link with bimp_salesInvoice_saveExternalId or bimp_invoiceForCustomerPayment_saveExternalId (api-saveExternalId) so the next sync finds it instead of duplicating it.`,
   },
 
   bimp_production_workflow: {
@@ -314,6 +359,15 @@ Before production, ensure materials are available:
 - Filter by period: periodable filter
 - Filter by org: organizations filter
 - Flags: showAll (include archived/drafts), managerialAccounting, bookkeperAccounting
+- Cancel: bimp_purchaseInvoice_cancel (api-cancel); writes go through bimp_api_write
+
+### 3. Payment to Supplier (paymentToSupplier)
+- Create: bimp_paymentToSupplier_create; reverse with bimp_paymentToSupplier_cancel (api-cancel)
+
+### 4. Supplier Returns
+- Goods back to a supplier: refundSupplier (bimp_refundSupplier_create, bimp_refundSupplier_cancel via api-cancel)
+- Money back from a supplier: refundFromSupplier (bimp_refundFromSupplier_create, bimp_refundFromSupplier_cancel via api-cancel)
+- Supplier's product list: counterpartyNomenclature (bimp_counterpartyNomenclature_readList takes a nomenclature)
 
 ## Related Entities
 
