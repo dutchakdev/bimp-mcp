@@ -21,10 +21,36 @@ export interface ServerContext {
   writeSplit: boolean;
 }
 
-export function parseFlags(env: NodeJS.ProcessEnv): { readOnly: boolean; writeSplit: boolean } {
-  const readOnly = env.BIMP_MCP_READ_ONLY === "true" || env.BIMP_MCP_READ_ONLY === "1";
-  const writeSplit = !(env.BIMP_MCP_WRITE_SPLIT === "false" || env.BIMP_MCP_WRITE_SPLIT === "0");
+const TRUTHY = new Set(["true", "1", "yes", "on"]);
+const FALSY = new Set(["", "false", "0", "no", "off"]);
+
+/**
+ * Mode flags from the environment. Values are trimmed and case-insensitive.
+ * BIMP_MCP_READ_ONLY fails closed: any value that is neither truthy nor falsy
+ * turns read-only on and emits one warning. BIMP_MCP_WRITE_SPLIT is off only
+ * for an explicit falsy word.
+ */
+export function parseFlags(
+  env: NodeJS.ProcessEnv,
+  warn: (message: string) => void = (message) => console.error(message)
+): { readOnly: boolean; writeSplit: boolean } {
+  const ro = (env.BIMP_MCP_READ_ONLY ?? "").trim().toLowerCase();
+  let readOnly = TRUTHY.has(ro);
+  if (!readOnly && !FALSY.has(ro)) {
+    readOnly = true;
+    warn(
+      `bimp-mcp: unrecognised BIMP_MCP_READ_ONLY=${JSON.stringify(env.BIMP_MCP_READ_ONLY)}; ` +
+        "running read-only (use true/false)."
+    );
+  }
+  const split = (env.BIMP_MCP_WRITE_SPLIT ?? "").trim().toLowerCase();
+  const writeSplit = !(split !== "" && FALSY.has(split));
   return { readOnly, writeSplit };
+}
+
+/** One-line startup summary of the effective mode. Logs no other env value. */
+export function modeLine(flags: { readOnly: boolean; writeSplit: boolean }): string {
+  return `bimp-mcp: mode=${flags.writeSplit ? "split" : "legacy"} read-only=${flags.readOnly}`;
 }
 
 const READ_ONLY_COPY = "Write operations are disabled: server runs with BIMP_MCP_READ_ONLY=true.";
@@ -250,13 +276,14 @@ export function buildToolList(ctx: ServerContext): Tool[] {
     }
   );
 
+  // Default-deny: anything not explicitly "read" is treated as a write.
   for (const t of ctx.utilities) {
-    if (readOnly && t.access === "write") continue;
+    if (readOnly && t.access !== "read") continue;
     list.push({
       name: t.name,
       description: t.description,
       inputSchema: t.inputSchema as Tool["inputSchema"],
-      annotations: t.access === "write" ? WRITE_ANNOTATIONS : READ_ANNOTATIONS,
+      annotations: t.access === "read" ? READ_ANNOTATIONS : WRITE_ANNOTATIONS,
     });
   }
 
@@ -309,9 +336,13 @@ async function executeOp(
   const toolDef = ctx.toolMap.get(toolName);
   if (!toolDef) return unknownTool(ctx, toolName);
 
+  // Default-deny: anything not explicitly "read" is treated as a write.
   const access = toolDef.metadata.access;
-  if (access === "write" && ctx.readOnly) return text(READ_ONLY_COPY, true);
-  if (entry === "bimp_api" && access === "write" && ctx.writeSplit) {
+  const isRead = access === "read";
+  if (!isRead && ctx.readOnly) return text(READ_ONLY_COPY, true);
+  // In split mode writes go only through bimp_api_write: bimp_api and direct
+  // generated names refuse them. Legacy mode keeps both routes working.
+  if (entry !== "bimp_api_write" && !isRead && ctx.writeSplit) {
     return text(`${toolName} is a write operation. Use bimp_api_write.`, true);
   }
   if (entry === "bimp_api_write" && access === "read") {
@@ -322,7 +353,7 @@ async function executeOp(
     toolDef.metadata.method,
     toolDef.metadata.path,
     callParams,
-    access === "read" ? { retry: true } : undefined
+    isRead ? { retry: true } : undefined
   );
 
   const { fields, light } = projection ?? {};
@@ -359,7 +390,7 @@ export async function handleToolCall(
 
     const utility = ctx.utilities.find((t) => t.name === name);
     if (utility) {
-      if (utility.access === "write" && ctx.readOnly) return text(READ_ONLY_COPY, true);
+      if (utility.access !== "read" && ctx.readOnly) return text(READ_ONLY_COPY, true);
       return text(formatResult(await utility.handler(args)));
     }
 
@@ -372,7 +403,8 @@ export async function handleToolCall(
       return await executeOp(ctx, name, String(args.tool_name ?? ""), callParams, projection);
     }
 
-    // Direct generated names stay routable for backward compatibility.
+    // Direct generated names stay routable for backward compatibility: reads in
+    // every mode, writes only in legacy mode (executeOp enforces this).
     return await executeOp(ctx, "direct", name, args);
   } catch (error) {
     if (error instanceof BimpApiError) return text(error.message, true);

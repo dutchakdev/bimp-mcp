@@ -10,7 +10,13 @@ import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { BimpClient, type BimpClientConfig } from "./client.js";
 import { generateTools, type ToolDefinition } from "./tool-generator.js";
-import { buildToolList, handleToolCall, parseFlags, type ServerContext } from "./server-tools.js";
+import {
+  buildToolList,
+  handleToolCall,
+  modeLine,
+  parseFlags,
+  type ServerContext,
+} from "./server-tools.js";
 import { PROMPT_TEXTS } from "./prompts.js";
 import { buildUtilities } from "./build-utilities.js";
 import { loadSpec } from "./spec-loader.js";
@@ -46,12 +52,15 @@ for (const tool of generatedTools) {
   toolMap.set(tool.name, tool);
 }
 
+const flags = parseFlags(process.env);
+console.error(modeLine(flags));
+
 const ctx: ServerContext = {
   client,
   tools: generatedTools,
   toolMap,
   utilities: buildUtilities(client, toolMap),
-  ...parseFlags(process.env),
+  ...flags,
 };
 
 const { version } = JSON.parse(

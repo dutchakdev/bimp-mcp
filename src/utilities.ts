@@ -339,7 +339,7 @@ async function fetchCursorPages(
 }
 
 /** Read utilities run under readOnlyHint, so they must never reach a write op. */
-function assertReadOp(toolName: string, toolDef: ToolDefinition): void {
+export function assertReadOp(toolName: string, toolDef: ToolDefinition): void {
   if (toolDef.metadata.access !== "read") {
     throw new Error(`${toolName} is not a read operation. Use bimp_api_write for write operations.`);
   }
@@ -427,6 +427,10 @@ function createFetchAllTool(
         throw new Error(`Tool not found: ${toolName}`);
       }
       assertReadOp(toolName, toolDef);
+      // The enrich op is derived from the list name, so check it before any request.
+      const readToolName = deriveReadToolName(toolName);
+      const readToolDef = enrich ? toolMap.get(readToolName) : undefined;
+      if (readToolDef) assertReadOp(readToolName, readToolDef);
 
       let allItems: Array<Record<string, unknown>> = [];
       const paginationType = toolDef.metadata.paginationType;
@@ -505,8 +509,6 @@ function createFetchAllTool(
 
       // Enrich: call the read endpoint for each item
       if (enrich && allItems.length > 0) {
-        const readToolName = deriveReadToolName(toolName);
-        const readToolDef = toolMap.get(readToolName);
         if (!readToolDef) {
           throw new Error(
             `Cannot enrich: read tool not found (expected ${readToolName})`

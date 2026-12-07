@@ -1,6 +1,6 @@
 import type { BimpClient } from "./client.js";
 import type { ToolDefinition } from "./tool-generator.js";
-import { fetchOffsetPages, type UtilityTool } from "./utilities.js";
+import { assertReadOp, fetchOffsetPages, type UtilityTool } from "./utilities.js";
 import {
   aggregateTurnovers,
   QTY_KEYS,
@@ -99,6 +99,7 @@ export function createInventoryTurnoversTool(
 
       const toolDef = toolMap.get(OP);
       if (!toolDef) throw new Error(`Operation ${OP} is not available in the loaded API spec`);
+      assertReadOp(OP, toolDef);
 
       const body: Record<string, unknown> = {
         dateFrom: params.dateFrom,

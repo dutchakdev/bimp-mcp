@@ -5,12 +5,13 @@ import {
   buildToolList,
   formatResult,
   handleToolCall,
+  modeLine,
   parseFlags,
   suggestToolNames,
   type ServerContext,
 } from "../../src/server-tools.js";
 import type { Access, ListShape, ToolDefinition } from "../../src/tool-generator.js";
-import { createUtilityTools } from "../../src/utilities.js";
+import { createUtilityTools, type UtilityTool } from "../../src/utilities.js";
 import { createNomenclaturesTools } from "../../src/nomenclatures-extended.js";
 import { createSalesAggregateTool } from "../../src/sales-aggregate-tool.js";
 import { createInventoryTurnoversTool } from "../../src/inventory-turnovers-tool.js";
@@ -133,6 +134,105 @@ describe("parseFlags", () => {
     expect(parseFlags({ BIMP_MCP_READ_ONLY: "1" }).readOnly).toBe(true);
     expect(parseFlags({ BIMP_MCP_READ_ONLY: "true" }).readOnly).toBe(true);
   });
+
+  it("normalizes case and whitespace; unknown READ_ONLY values fail closed (I2)", () => {
+    const warn = vi.fn();
+    for (const v of ["TRUE", " true ", "True", "yes", "on", "enabled"]) {
+      expect(parseFlags({ BIMP_MCP_READ_ONLY: v }, warn).readOnly, JSON.stringify(v)).toBe(true);
+    }
+    for (const v of ["", "off", "OFF", "false", "0", "no", " No "]) {
+      expect(parseFlags({ BIMP_MCP_READ_ONLY: v }, warn).readOnly, JSON.stringify(v)).toBe(false);
+    }
+    // only the unrecognised value warns, once, and names it
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain('"enabled"');
+    expect(warn.mock.calls[0][0]).not.toContain("\n");
+  });
+
+  it("write split turns off only for false/0/no/off, any case (I2)", () => {
+    expect(parseFlags({ BIMP_MCP_WRITE_SPLIT: "FALSE" }).writeSplit).toBe(false);
+    expect(parseFlags({ BIMP_MCP_WRITE_SPLIT: "No" }).writeSplit).toBe(false);
+    expect(parseFlags({ BIMP_MCP_WRITE_SPLIT: " off " }).writeSplit).toBe(false);
+    expect(parseFlags({ BIMP_MCP_WRITE_SPLIT: "" }).writeSplit).toBe(true);
+    expect(parseFlags({ BIMP_MCP_WRITE_SPLIT: "whatever" }).writeSplit).toBe(true);
+  });
+
+  it("formats the startup mode line (I2)", () => {
+    expect(modeLine({ readOnly: false, writeSplit: true })).toBe("bimp-mcp: mode=split read-only=false");
+    expect(modeLine({ readOnly: true, writeSplit: false })).toBe("bimp-mcp: mode=legacy read-only=true");
+  });
+});
+
+describe("default-deny access (I3)", () => {
+  function mysteryDef(): ToolDefinition {
+    const d = def("bimp_mystery_doThing", "/org2/mystery/api-doThing", "read", "none");
+    (d.metadata as { access?: Access }).access = undefined;
+    return d;
+  }
+
+  it("a generated op with undefined access is hidden and refused in read-only mode", async () => {
+    const ctx = makeCtx({ readOnly: true });
+    const mystery = mysteryDef();
+    ctx.tools = [...ctx.tools, mystery];
+    ctx.toolMap.set(mystery.name, mystery);
+    const api = buildToolList(ctx).find((t) => t.name === "bimp_api")!;
+    expect(api.description).not.toContain("doThing");
+    for (const [name, args] of [
+      ["bimp_api", { tool_name: mystery.name }],
+      [mystery.name, {}],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const r = await handleToolCall(ctx, name, args);
+      expect(r.isError, name).toBe(true);
+      expect(text(r), name).toBe(READ_ONLY_COPY);
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("bimp_api refuses an op with undefined access in split mode", async () => {
+    const ctx = makeCtx();
+    const mystery = mysteryDef();
+    ctx.toolMap.set(mystery.name, mystery);
+    const r = await handleToolCall(ctx, "bimp_api", { tool_name: mystery.name });
+    expect(r.isError).toBe(true);
+    expect(text(r)).toBe("bimp_mystery_doThing is a write operation. Use bimp_api_write.");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("a utility with undefined access is hidden and refused in read-only mode", async () => {
+    const ctx = makeCtx({ readOnly: true });
+    const handler = vi.fn(async () => ctx.client.request("POST", "/org2/mystery/api-doThing", {}));
+    ctx.utilities = [
+      ...ctx.utilities,
+      {
+        name: "bimp_mystery_tool",
+        description: "mystery",
+        inputSchema: { type: "object", properties: {} },
+        handler,
+      } as unknown as UtilityTool,
+    ];
+    expect(buildToolList(ctx).map((t) => t.name)).not.toContain("bimp_mystery_tool");
+    const r = await handleToolCall(ctx, "bimp_mystery_tool", {});
+    expect(r.isError).toBe(true);
+    expect(text(r)).toBe(READ_ONLY_COPY);
+    expect(handler).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("a utility with undefined access gets write annotations when listed", () => {
+    const ctx = makeCtx();
+    ctx.utilities = [
+      ...ctx.utilities,
+      {
+        name: "bimp_mystery_tool",
+        description: "mystery",
+        inputSchema: { type: "object", properties: {} },
+        handler: vi.fn(),
+      } as unknown as UtilityTool,
+    ];
+    const t = buildToolList(ctx).find((x) => x.name === "bimp_mystery_tool")!;
+    expect(t.annotations).toMatchObject({ destructiveHint: true });
+    expect(t.annotations).not.toHaveProperty("readOnlyHint");
+  });
 });
 
 describe("routing", () => {
@@ -185,6 +285,21 @@ describe("routing", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it("split mode rejects a direct generated write name before any request (M3)", async () => {
+    const r = await handleToolCall(ctx, "bimp_salesInvoice_create", {});
+    expect(r.isError).toBe(true);
+    expect(text(r)).toBe("bimp_salesInvoice_create is a write operation. Use bimp_api_write.");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("legacy mode keeps direct generated write names working (M3)", async () => {
+    const legacy = makeCtx({ writeSplit: false });
+    const r = await handleToolCall(legacy, "bimp_salesInvoice_create", { a: 1 });
+    expect(r.isError).toBeUndefined();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][2]).toEqual({ a: 1 });
+  });
+
   it("BimpApiError becomes isError text", async () => {
     request.mockRejectedValue(new BimpApiError(400, "POST", "/p", ["bad"], [], "bad"));
     const r = await handleToolCall(ctx, "bimp_api", { tool_name: "bimp_salesInvoice_readList" });
@@ -226,6 +341,27 @@ describe("utility access guards", () => {
       expect(r.isError).toBe(true);
       expect(text(r)).toContain("is not a read operation");
     }
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("fetch_all enrich refuses a derived read op that is not a read, before any request (I3)", async () => {
+    const ctx = makeCtx();
+    const badRead = def("bimp_salesInvoice_read", "/org2/salesInvoice/api-read", "write", "none");
+    ctx.toolMap.set(badRead.name, badRead);
+    request.mockResolvedValue({ success: true, data: [{ uuid: "a" }] });
+    const r = await handleToolCall(ctx, "bimp_fetch_all", { tool: "bimp_salesInvoice_readList", enrich: true });
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("bimp_salesInvoice_read is not a read operation");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("turnovers refuses a readTurnovers op that is not a read, before any request (I3)", async () => {
+    const ctx = makeCtx();
+    const badOp = def("bimp_inventory_readTurnovers", "/org2/inventory/api-readTurnovers", "write", "array");
+    ctx.toolMap.set(badOp.name, badOp);
+    const r = await handleToolCall(ctx, "bimp_inventory_turnovers", { dateFrom: "2026-11-01", dateTo: "2026-11-30" });
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("bimp_inventory_readTurnovers is not a read operation");
     expect(request).not.toHaveBeenCalled();
   });
 
