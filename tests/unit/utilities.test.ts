@@ -91,6 +91,7 @@ describe("bimp_fetch_all", () => {
     const fetchAll = getFetchAll();
     const result = (await fetchAll.handler({
       tool: "bimp_nomenclature_readList",
+      pageConcurrency: 1,
     })) as { items: unknown[]; count: number };
 
     expect(result.count).toBe(130);
@@ -153,6 +154,7 @@ describe("bimp_fetch_all", () => {
     const result = (await fetchAll.handler({
       tool: "bimp_nomenclature_readList",
       enrich: true,
+      pageConcurrency: 1,
     })) as { items: Array<{ fullField?: string }>; count: number };
 
     expect(result.items[0]).toHaveProperty("fullField", "yes");

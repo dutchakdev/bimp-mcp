@@ -125,7 +125,7 @@ Annotated `readOnlyHint: true`, safe to auto-approve.
 | `bimp_api` | Call any **read** operation (`tool_name`, `params`). Optional `fields` / `light` shrink list results. Reads are retried on 429/502/503/504 and network errors. |
 | `bimp_api_schema` | Describe operations (parameters, response fields) by `tool_name` or `entity`. |
 | `bimp_auth_listCompanies` | List accessible companies. |
-| `bimp_fetch_all` | Auto-paginate any readList (offset, cursor, page). `enrich` fetches full details per record; `fields` / `light` project results. Accepts read operations only. |
+| `bimp_fetch_all` | Auto-paginate any readList (offset, cursor, page; `data` / `data.rows` / `data.items` shapes). Offset pages are fetched concurrently (`pageConcurrency`, 1-8, default 4). Required body fields (e.g. `period`) go in `filters`. `enrich` fetches full details per record; `fields` / `light` project results. Accepts read operations only. |
 | `bimp_batch_read` | Parallel read of full details for an array of UUIDs. Accepts read operations only. |
 | `bimp_nomenclature_findByArticle` | Find nomenclature records by article/SKU with local filtering. |
 | `bimp_sales_aggregate` | Server-side sales aggregation over a `period`: `matrix` / `abc` / `seasonality` / `all`. |

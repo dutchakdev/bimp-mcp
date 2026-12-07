@@ -1,5 +1,6 @@
 import type { BimpClient } from "./client.js";
 import type { Access, ToolDefinition } from "./tool-generator.js";
+import { getListItems } from "./list-shape.js";
 
 export interface UtilityTool {
   name: string;
@@ -126,7 +127,8 @@ async function batchReadUuids(
     const response = (await client.request(
       toolDef.metadata.method,
       toolDef.metadata.path,
-      { uuid }
+      { uuid },
+      { retry: true }
     )) as { success: boolean; data: unknown };
     return { uuid, data: response.data };
   });
@@ -225,6 +227,116 @@ export function project(
   });
 }
 
+type Row = Record<string, unknown>;
+
+const DEFAULT_PAGE_CONCURRENCY = 4;
+const MAX_PAGE_CONCURRENCY = 8;
+
+function clampPageConcurrency(value: unknown): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : DEFAULT_PAGE_CONCURRENCY;
+  return Math.min(MAX_PAGE_CONCURRENCY, Math.max(1, n));
+}
+
+/**
+ * Offset pagination with concurrent page windows. Items come back in offset
+ * order (results are collected per page index, never by completion order) and
+ * are trimmed to `limit`. A window never requests pages past the one that
+ * reaches `limit`, and stops at the first short page (later pages in that
+ * window are discarded). For `rows` shape the first page's `total` bounds the
+ * remaining pages.
+ */
+export async function fetchOffsetPages(
+  client: BimpClient,
+  toolDef: ToolDefinition,
+  body: Record<string, unknown>,
+  opts: { pageConcurrency: number; limit?: number }
+): Promise<Row[]> {
+  const concurrency = clampPageConcurrency(opts.pageConcurrency);
+  const limit = opts.limit && opts.limit > 0 ? opts.limit : undefined;
+  let endPage = limit ? Math.ceil(limit / PAGE_SIZE) : Infinity;
+
+  const fetchPage = async (page: number): Promise<{ items: Row[]; total?: number }> => {
+    const response = await client.request(
+      toolDef.metadata.method,
+      toolDef.metadata.path,
+      { ...body, pagination: { offset: page * PAGE_SIZE, count: PAGE_SIZE } },
+      { retry: true }
+    );
+    const items = (getListItems(response)?.items ?? []) as Row[];
+    const total = (response as { data?: { total?: unknown } } | null)?.data?.total;
+    return { items, total: typeof total === "number" ? total : undefined };
+  };
+
+  const all: Row[] = [];
+  let nextPage = 0;
+
+  if (toolDef.metadata.listShape === "rows" && endPage > 0) {
+    // Page 1 alone: its `total` tells us how many pages remain.
+    const first = await fetchPage(0);
+    all.push(...first.items);
+    nextPage = 1;
+    if (first.items.length < PAGE_SIZE) return finish(all, limit);
+    if (first.total !== undefined) endPage = Math.min(endPage, Math.ceil(first.total / PAGE_SIZE));
+  }
+
+  while (nextPage < endPage && !(limit && all.length >= limit)) {
+    const windowEnd = Math.min(nextPage + concurrency, endPage);
+    const pages = Array.from({ length: windowEnd - nextPage }, (_, i) => nextPage + i);
+    const results = await Promise.all(pages.map(fetchPage));
+    let short = false;
+    for (const r of results) {
+      all.push(...r.items);
+      if (r.items.length < PAGE_SIZE) {
+        short = true;
+        break; // discard later pages in this window
+      }
+    }
+    if (short) break;
+    nextPage = windowEnd;
+  }
+
+  return finish(all, limit);
+}
+
+function finish(items: Row[], limit?: number): Row[] {
+  return limit && items.length > limit ? items.slice(0, limit) : items;
+}
+
+/** Sequential cursor pagination: each call depends on the previous next_cursor. */
+async function fetchCursorPages(
+  client: BimpClient,
+  toolDef: ToolDefinition,
+  body: Record<string, unknown>,
+  limit?: number
+): Promise<Row[]> {
+  const all: Row[] = [];
+  const byBatches = Boolean(body.byBatches);
+  let lastId: unknown;
+  let lastBatchId: unknown;
+  while (true) {
+    const params: Record<string, unknown> = {
+      ...body,
+      limit: PAGE_SIZE,
+      ...(lastId ? { lastId } : {}),
+      ...(byBatches && lastBatchId ? { lastBatchId } : {}),
+    };
+    const response = await client.request(
+      toolDef.metadata.method,
+      toolDef.metadata.path,
+      params,
+      { retry: true }
+    );
+    const items = (getListItems(response)?.items ?? []) as Row[];
+    all.push(...items);
+    if (limit && all.length >= limit) return all.slice(0, limit);
+
+    const data = (response as { data?: Record<string, unknown> } | null)?.data ?? {};
+    lastId = data.next_cursor;
+    lastBatchId = data.next_cursor_batch_id;
+    if (!lastId || items.length < PAGE_SIZE) return all;
+  }
+}
+
 /** Read utilities run under readOnlyHint, so they must never reach a write op. */
 function assertReadOp(toolName: string, toolDef: ToolDefinition): void {
   if (toolDef.metadata.access !== "read") {
@@ -241,7 +353,9 @@ function createFetchAllTool(
     access: "read",
     description:
       "Auto-paginate any readList endpoint to fetch all items. " +
-      "Supports offset, cursor, page, and none pagination types. " +
+      "Supports offset, cursor, page, and none pagination types, and the data / data.rows / data.items list shapes. " +
+      "Offset pages are fetched concurrently (pageConcurrency, default 4, max 8). " +
+      "Required non-pagination body fields (e.g. period for readMovements) go in filters: filters:{period:[from,to], documentTypes:[...]}. " +
       "Use enrich=true to call the corresponding read endpoint for full details on each item.\n\n" +
       "Client-side filters (applied AFTER pagination, because the server ignores them on /org2/nomenclature/*): " +
       "filters.article (exact), filters.articleContains, filters.isKit. " +
@@ -271,7 +385,14 @@ function createFetchAllTool(
         },
         filters: {
           type: "object",
-          description: "Filter parameters. Known client-side keys (article, articleContains, name, nameContains, isKit) are applied locally after pagination. All others are passed to the API.",
+          description: "Filter parameters. Known client-side keys (article, articleContains, name, nameContains, isKit) are applied locally after pagination. All others are passed to the API. Required non-pagination body fields go here, e.g. readMovements: filters:{period:[from,to], documentTypes:[...]}.",
+        },
+        pageConcurrency: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_PAGE_CONCURRENCY,
+          default: DEFAULT_PAGE_CONCURRENCY,
+          description: "Offset pagination only: pages fetched concurrently per window (1-8, default 4). Results stay in offset order.",
         },
         fields: {
           type: "array",
@@ -310,61 +431,12 @@ function createFetchAllTool(
       const paginationType = toolDef.metadata.paginationType;
 
       if (paginationType === "offset") {
-        let offset = 0;
-        while (true) {
-          const requestParams: Record<string, unknown> = {
-            ...serverFilters,
-            pagination: { offset, count: PAGE_SIZE },
-          };
-
-          const response = (await client.request(
-            toolDef.metadata.method,
-            toolDef.metadata.path,
-            requestParams
-          )) as { success: boolean; data: unknown[] };
-
-          const page = response.data ?? [];
-          allItems.push(...(page as Array<Record<string, unknown>>));
-
-          if (fetchLimit && allItems.length >= fetchLimit) {
-            allItems = allItems.slice(0, fetchLimit);
-            break;
-          }
-
-          if (page.length < PAGE_SIZE) {
-            break;
-          }
-
-          offset += PAGE_SIZE;
-        }
+        allItems = await fetchOffsetPages(client, toolDef, serverFilters, {
+          pageConcurrency: clampPageConcurrency(params.pageConcurrency),
+          limit: fetchLimit,
+        });
       } else if (paginationType === "cursor") {
-        let cursor: string | undefined;
-        while (true) {
-          const requestParams: Record<string, unknown> = {
-            ...serverFilters,
-            ...(cursor ? { cursor } : {}),
-            count: PAGE_SIZE,
-          };
-
-          const response = (await client.request(
-            toolDef.metadata.method,
-            toolDef.metadata.path,
-            requestParams
-          )) as { success: boolean; data: unknown[]; cursor?: string };
-
-          const page = response.data ?? [];
-          allItems.push(...(page as Array<Record<string, unknown>>));
-
-          if (fetchLimit && allItems.length >= fetchLimit) {
-            allItems = allItems.slice(0, fetchLimit);
-            break;
-          }
-
-          cursor = response.cursor;
-          if (!cursor || page.length < PAGE_SIZE) {
-            break;
-          }
-        }
+        allItems = await fetchCursorPages(client, toolDef, serverFilters, fetchLimit);
       } else if (paginationType === "page") {
         let page = 1;
         while (true) {
@@ -377,7 +449,8 @@ function createFetchAllTool(
           const response = (await client.request(
             toolDef.metadata.method,
             toolDef.metadata.path,
-            requestParams
+            requestParams,
+            { retry: true }
           )) as { success: boolean; data: unknown[] };
 
           const items = response.data ?? [];
@@ -401,7 +474,8 @@ function createFetchAllTool(
         const response = (await client.request(
           toolDef.metadata.method,
           toolDef.metadata.path,
-          requestParams
+          requestParams,
+          { retry: true }
         )) as { success: boolean; data: unknown[] };
 
         const items = response.data ?? [];
