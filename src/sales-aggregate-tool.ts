@@ -19,6 +19,7 @@ const FX: Record<string, number> = {
 export function createSalesAggregateTool(client: ClientLike) {
   return {
     name: "bimp_sales_aggregate",
+    access: "read" as const,
     description:
       "Aggregate posted sales by product over a period, entirely server-side " +
       "(paginate + enrich + group), returning a compact matrix instead of thousands " +

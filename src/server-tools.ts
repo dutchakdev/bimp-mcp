@@ -1,0 +1,363 @@
+import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { BimpClient } from "./client.js";
+import { BimpApiError } from "./errors.js";
+import { getListItems } from "./list-shape.js";
+import type { Access, ToolDefinition } from "./tool-generator.js";
+import { project, type UtilityTool } from "./utilities.js";
+
+/**
+ * Maximum response size in characters. MCP clients have tool result size
+ * limits, so larger results are truncated to stay within safe bounds.
+ */
+export const MAX_RESPONSE_SIZE = 80_000;
+
+export interface ServerContext {
+  client: BimpClient;
+  tools: ToolDefinition[];
+  toolMap: Map<string, ToolDefinition>;
+  utilities: UtilityTool[];
+  readOnly: boolean;
+  writeSplit: boolean;
+}
+
+export function parseFlags(env: NodeJS.ProcessEnv): { readOnly: boolean; writeSplit: boolean } {
+  const readOnly = env.BIMP_MCP_READ_ONLY === "true" || env.BIMP_MCP_READ_ONLY === "1";
+  const writeSplit = !(env.BIMP_MCP_WRITE_SPLIT === "false" || env.BIMP_MCP_WRITE_SPLIT === "0");
+  return { readOnly, writeSplit };
+}
+
+const READ_ONLY_COPY = "Write operations are disabled: server runs with BIMP_MCP_READ_ONLY=true.";
+const SCHEMA_HINT = "Use bimp_api_schema to see an operation's parameters.";
+
+const READ_ANNOTATIONS = { readOnlyHint: true };
+const WRITE_ANNOTATIONS = { destructiveHint: true, idempotentHint: false };
+const SWITCH_ANNOTATIONS = { readOnlyHint: false, destructiveHint: false };
+
+// --- output ---------------------------------------------------------------
+
+/** Compact JSON; on overflow, truncates the located list and reports `_truncated`. */
+export function formatResult(result: unknown, maxSize: number = MAX_RESPONSE_SIZE): string {
+  const json = JSON.stringify(result) ?? "null";
+  if (json.length <= maxSize) return json;
+
+  const list = getListItems(result);
+  if (list) {
+    const total = list.items.length;
+    const build = (n: number) =>
+      JSON.stringify({
+        ...(list.replace(list.items.slice(0, n)) as Record<string, unknown>),
+        _truncated: {
+          total,
+          returned: n,
+          message:
+            `Response truncated: showing ${n} of ${total} items. ` +
+            `Re-call with limit=${n} and iterate with skip (skip=0, then skip=${n}, ...), ` +
+            "or use fields/light to shrink each item.",
+        },
+      });
+
+    let lo = 0;
+    let hi = total;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (build(mid).length <= maxSize) lo = mid;
+      else hi = mid - 1;
+    }
+    const out = build(lo);
+    if (out.length <= maxSize) return out;
+  }
+
+  return (
+    json.slice(0, maxSize) +
+    "... [TRUNCATED: response exceeded size limit. Use limit or filters to reduce result size.]"
+  );
+}
+
+// --- catalog and suggestions ---------------------------------------------
+
+function splitName(name: string): { entity: string; action: string } {
+  const parts = name.replace(/^bimp_/, "").split("_");
+  const action = parts.pop() ?? "";
+  return { entity: parts.join("_"), action };
+}
+
+/** One `entity: action, action` line per entity, for ops of the given access (or all). */
+export function buildCatalog(tools: ToolDefinition[], access: Access | "all"): string {
+  const byEntity = new Map<string, string[]>();
+  for (const tool of tools) {
+    if (access !== "all" && tool.metadata.access !== access) continue;
+    const { entity, action } = splitName(tool.name);
+    if (!byEntity.has(entity)) byEntity.set(entity, []);
+    byEntity.get(entity)!.push(action);
+  }
+  return [...byEntity.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([entity, actions]) => `${entity}: ${actions.join(", ")}`)
+    .join("\n");
+}
+
+function editDistance(a: string, b: string): number {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+/** Closest names to `query`: substring matches first, then small edit distance. */
+export function suggestToolNames(query: string, names: string[], max = 10): string[] {
+  const q = query.toLowerCase();
+  const threshold = Math.max(3, Math.ceil(q.length / 4));
+  return names
+    .map((name) => {
+      const n = name.toLowerCase();
+      const substring = n.includes(q) || q.includes(n);
+      return { name, substring, dist: editDistance(q, n) };
+    })
+    .filter((c) => c.substring || c.dist <= threshold)
+    .sort((a, b) => Number(b.substring) - Number(a.substring) || a.dist - b.dist)
+    .slice(0, max)
+    .map((c) => c.name);
+}
+
+// --- tool list ------------------------------------------------------------
+
+function canWrite(ctx: ServerContext): boolean {
+  return !ctx.readOnly;
+}
+
+export function buildToolList(ctx: ServerContext): Tool[] {
+  const { tools, readOnly, writeSplit } = ctx;
+  // bimp_api executes writes only in legacy mode (split off) and not read-only.
+  const apiWrites = canWrite(ctx) && !writeSplit;
+
+  const apiDescription = apiWrites
+    ? "Call any BIMP ERP API endpoint (read and write; legacy mode, BIMP_MCP_WRITE_SPLIT=false). " +
+      "tool_name is bimp_{entity}_{action}, e.g. bimp_specification_readList, bimp_salesInvoice_create.\n\n" +
+      "Available entities and actions:\n" +
+      buildCatalog(tools, "all") +
+      "\n\nCommon params: readList needs {pagination:{offset:0,count:100}}, read needs {uuid}, " +
+      "create/update need entity-specific fields. " +
+      "Filter by date: {periodable:[\"2026-01-01T00:00:00.000Z\",\"2026-12-31T23:59:59.000Z\"]}\n" +
+      SCHEMA_HINT
+    : "Call a read-only BIMP ERP API endpoint. " +
+      "tool_name is bimp_{entity}_{action}, e.g. bimp_specification_readList, bimp_nomenclature_read. " +
+      "Write operations live in bimp_api_write.\n\n" +
+      "Available entities and actions:\n" +
+      buildCatalog(tools, "read") +
+      "\n\nCommon params: readList needs {pagination:{offset:0,count:100}}, read needs {uuid}. " +
+      "Filter by date: {periodable:[\"2026-01-01T00:00:00.000Z\",\"2026-12-31T23:59:59.000Z\"]}. " +
+      "Use fields=[...] and/or light=true to shrink list results.\n" +
+      SCHEMA_HINT;
+
+  const list: Tool[] = [
+    {
+      name: "bimp_api",
+      description: apiDescription,
+      inputSchema: {
+        type: "object",
+        properties: {
+          tool_name: {
+            type: "string",
+            description: "Operation name: bimp_{entity}_{action} (e.g. bimp_specification_readList)",
+          },
+          params: {
+            type: "object",
+            description: "Parameters for the call. readList: {pagination:{offset:0,count:100}}. read: {uuid:\"...\"}.",
+          },
+          fields: {
+            type: "array",
+            items: { type: "string" },
+            description: "Project each list item to only these top-level keys.",
+          },
+          light: {
+            type: "boolean",
+            description: "Collapse nested objects to {uuid,name} and drop nested objects without them.",
+          },
+        },
+        required: ["tool_name"],
+      },
+      annotations: apiWrites ? WRITE_ANNOTATIONS : READ_ANNOTATIONS,
+    },
+  ];
+
+  if (writeSplit && !readOnly) {
+    list.push({
+      name: "bimp_api_write",
+      description:
+        "Call a BIMP ERP API endpoint that changes data (create, update, cancel, delete, ...). " +
+        "Read operations live in bimp_api.\n\n" +
+        "Available entities and actions:\n" +
+        buildCatalog(tools, "write") +
+        "\n" +
+        SCHEMA_HINT,
+      inputSchema: {
+        type: "object",
+        properties: {
+          tool_name: {
+            type: "string",
+            description: "Operation name: bimp_{entity}_{action} (e.g. bimp_salesInvoice_create)",
+          },
+          params: { type: "object", description: "Entity fields for the call." },
+        },
+        required: ["tool_name"],
+      },
+      annotations: WRITE_ANNOTATIONS,
+    });
+  }
+
+  list.push(
+    {
+      name: "bimp_api_schema",
+      description:
+        "Describe BIMP API operations. Pass tool_name for one operation's parameters and response fields, " +
+        "or entity to list that entity's operations.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tool_name: { type: "string", description: "Operation name, e.g. bimp_salesInvoice_create" },
+          entity: { type: "string", description: "Entity name, e.g. salesInvoice" },
+        },
+      },
+      annotations: READ_ANNOTATIONS,
+    },
+    {
+      name: "bimp_auth_listCompanies",
+      description: "List all companies accessible to the current user",
+      inputSchema: { type: "object", properties: {} },
+      annotations: READ_ANNOTATIONS,
+    },
+    {
+      name: "bimp_auth_switchCompany",
+      description: "Switch to a different company by code (e.g. '000001398') or UUID",
+      inputSchema: {
+        type: "object",
+        properties: {
+          codeOrUuid: { type: "string", description: "Company code or UUID to switch to" },
+        },
+        required: ["codeOrUuid"],
+      },
+      annotations: SWITCH_ANNOTATIONS,
+    }
+  );
+
+  for (const t of ctx.utilities) {
+    if (readOnly && t.access === "write") continue;
+    list.push({
+      name: t.name,
+      description: t.description,
+      inputSchema: t.inputSchema as Tool["inputSchema"],
+      annotations: t.access === "write" ? WRITE_ANNOTATIONS : READ_ANNOTATIONS,
+    });
+  }
+
+  return list;
+}
+
+// --- call routing ---------------------------------------------------------
+
+function text(value: string, isError = false): CallToolResult {
+  return { content: [{ type: "text", text: value }], ...(isError ? { isError: true } : {}) };
+}
+
+function unknownTool(ctx: ServerContext, name: string): CallToolResult {
+  const suggestions = suggestToolNames(name, [...ctx.toolMap.keys()]);
+  const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
+  return text(
+    `Unknown tool: ${name}.${didYouMean} Use bimp_api_schema with entity to list operations.`,
+    true
+  );
+}
+
+type Entry = "bimp_api" | "bimp_api_write" | "direct";
+
+/** Executes one generated operation. The single path to client.request for generated ops. */
+async function executeOp(
+  ctx: ServerContext,
+  entry: Entry,
+  toolName: string,
+  callParams: Record<string, unknown>,
+  projection?: { fields?: string[]; light?: boolean }
+): Promise<CallToolResult> {
+  const toolDef = ctx.toolMap.get(toolName);
+  if (!toolDef) return unknownTool(ctx, toolName);
+
+  const access = toolDef.metadata.access;
+  if (access === "write" && ctx.readOnly) return text(READ_ONLY_COPY, true);
+  if (entry === "bimp_api" && access === "write" && ctx.writeSplit) {
+    return text(`${toolName} is a write operation. Use bimp_api_write.`, true);
+  }
+  if (entry === "bimp_api_write" && access === "read") {
+    return text(`${toolName} is a read operation. Use bimp_api.`, true);
+  }
+
+  let result = await ctx.client.request(
+    toolDef.metadata.method,
+    toolDef.metadata.path,
+    callParams,
+    access === "read" ? { retry: true } : undefined
+  );
+
+  const { fields, light } = projection ?? {};
+  if ((fields && fields.length > 0) || light) {
+    const list = getListItems(result);
+    if (list) {
+      result = list.replace(project(list.items as Array<Record<string, unknown>>, fields, light));
+    }
+  }
+  return text(formatResult(result));
+}
+
+export async function handleToolCall(
+  ctx: ServerContext,
+  name: string,
+  args: Record<string, unknown>
+): Promise<CallToolResult> {
+  try {
+    if (name === "bimp_auth_listCompanies") {
+      try {
+        return text(formatResult(await ctx.client.listCompanies()));
+      } catch {
+        // Service mode (or listing unavailable): return active-company context instead.
+        return text(formatResult(await ctx.client.describeCompany()));
+      }
+    }
+    if (name === "bimp_auth_switchCompany") {
+      await ctx.client.switchCompany(args.codeOrUuid as string);
+      return text(`Switched to company: ${args.codeOrUuid}`);
+    }
+    if (name === "bimp_api_schema") {
+      return text("bimp_api_schema is not implemented yet", true);
+    }
+
+    const utility = ctx.utilities.find((t) => t.name === name);
+    if (utility) {
+      if (utility.access === "write" && ctx.readOnly) return text(READ_ONLY_COPY, true);
+      return text(formatResult(await utility.handler(args)));
+    }
+
+    if (name === "bimp_api" || name === "bimp_api_write") {
+      const callParams = (args.params ?? {}) as Record<string, unknown>;
+      const projection =
+        name === "bimp_api"
+          ? { fields: args.fields as string[] | undefined, light: args.light as boolean | undefined }
+          : undefined;
+      return await executeOp(ctx, name, String(args.tool_name ?? ""), callParams, projection);
+    }
+
+    // Direct generated names stay routable for backward compatibility.
+    return await executeOp(ctx, "direct", name, args);
+  } catch (error) {
+    if (error instanceof BimpApiError) return text(error.message, true);
+    const message = error instanceof Error ? error.message : String(error);
+    return text(`Error: ${message}`, true);
+  }
+}

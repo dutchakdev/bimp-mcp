@@ -76,6 +76,7 @@ export function toCyrillic(obj: Record<string, unknown>): Record<string, unknown
 function createNomenclaturesReadTool(client: BimpClient): UtilityTool {
   return {
     name: "bimp_nomenclatures_read",
+    access: "read",
     description:
       "Read full product card including planning/accounting fields " +
       "(minStock, maxStock, speedOfDemand, insuranceReserve, deliveryTerm) " +
@@ -138,6 +139,7 @@ async function buildKitCompositionItem(
 function createNomenclaturesUpsertTool(client: BimpClient): UtilityTool {
   return {
     name: "bimp_nomenclatures_upsert",
+    access: "write",
     description:
       "Create or update a product via /org2/nomenclatures/upsert (plural). " +
       "For update: uuid is required. For create: uuid is optional. " +
@@ -232,6 +234,7 @@ function createNomenclaturesUpsertTool(client: BimpClient): UtilityTool {
 function createNomenclaturesReadListTool(client: BimpClient): UtilityTool {
   return {
     name: "bimp_nomenclatures_readList",
+    access: "read",
     description:
       "List all products from the extended nomenclatures endpoint. " +
       "Returns English-mapped items including minStock field.",

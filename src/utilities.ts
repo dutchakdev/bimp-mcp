@@ -1,9 +1,11 @@
 import type { BimpClient } from "./client.js";
-import type { ToolDefinition } from "./tool-generator.js";
+import type { Access, ToolDefinition } from "./tool-generator.js";
 
 export interface UtilityTool {
   name: string;
   description: string;
+  /** read tools stay available in read-only mode; write tools are hidden and rejected. */
+  access: Access;
   inputSchema: {
     type: "object";
     properties: Record<string, unknown>;
@@ -223,12 +225,20 @@ export function project(
   });
 }
 
+/** Read utilities run under readOnlyHint, so they must never reach a write op. */
+function assertReadOp(toolName: string, toolDef: ToolDefinition): void {
+  if (toolDef.metadata.access !== "read") {
+    throw new Error(`${toolName} is not a read operation. Use bimp_api_write for write operations.`);
+  }
+}
+
 function createFetchAllTool(
   client: BimpClient,
   toolMap: Map<string, ToolDefinition>
 ): UtilityTool {
   return {
     name: "bimp_fetch_all",
+    access: "read",
     description:
       "Auto-paginate any readList endpoint to fetch all items. " +
       "Supports offset, cursor, page, and none pagination types. " +
@@ -294,6 +304,7 @@ function createFetchAllTool(
       if (!toolDef) {
         throw new Error(`Tool not found: ${toolName}`);
       }
+      assertReadOp(toolName, toolDef);
 
       let allItems: Array<Record<string, unknown>> = [];
       const paginationType = toolDef.metadata.paginationType;
@@ -462,6 +473,7 @@ function createBatchReadTool(
 ): UtilityTool {
   return {
     name: "bimp_batch_read",
+    access: "read",
     description:
       "Read multiple items by UUID in parallel. Provide the read tool name and an array of UUIDs.",
     inputSchema: {
@@ -493,6 +505,8 @@ function createBatchReadTool(
         throw new Error(`Tool not found: ${toolName}`);
       }
 
+      assertReadOp(toolName, toolDef);
+
       return batchReadUuids(client, toolDef, uuids, concurrency);
     },
   };
@@ -504,6 +518,7 @@ function createBulkUpdateTool(
 ): UtilityTool {
   return {
     name: "bimp_bulk_update",
+    access: "write",
     description:
       "Update multiple items in parallel. Provide the update tool name and an array of items (each must include uuid).",
     inputSchema: {
@@ -533,6 +548,17 @@ function createBulkUpdateTool(
       const toolDef = toolMap.get(toolName);
       if (!toolDef) {
         throw new Error(`Tool not found: ${toolName}`);
+      }
+
+      const action = toolName.split("_").pop() ?? "";
+      if (
+        toolDef.metadata.access !== "write" ||
+        !(action.startsWith("update") || action === "upsert")
+      ) {
+        throw new Error(
+          `${toolName} is not allowed: bimp_bulk_update accepts only update/upsert operations. ` +
+            "Use bimp_api_write for create, cancel, delete and other single operations."
+        );
       }
 
       let updated = 0;
@@ -572,6 +598,7 @@ function createPriceListSyncPricesTool(
 ): UtilityTool {
   return {
     name: "bimp_priceList_syncPrices",
+    access: "write",
     description:
       "Bulk dry-run/apply sync for price-list item prices with compact output. " +
       "Fetches nomenclature once, matches items by uuid/article/normalized article/sku, " +
@@ -910,6 +937,7 @@ function createFindByArticleTool(
 ): UtilityTool {
   return {
     name: "bimp_nomenclature_findByArticle",
+    access: "read",
     description:
       "Find nomenclature records by article (SKU). Server-side article filtering on " +
       "/org2/nomenclature/api-readList is unreliable, so this tool paginates and filters " +

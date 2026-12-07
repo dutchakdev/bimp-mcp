@@ -25,8 +25,9 @@
 
 ## Features
 
-- **~135 auto-generated tools** from OpenAPI 3.1 spec — edit `bimp-api.json`, restart, done
-- **5 utility tools** for bulk operations & analytics: `bimp_fetch_all` (with `fields`/`light` projection), `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle`, `bimp_sales_aggregate`
+- **~135 operations from the OpenAPI 3.1 spec** exposed through `bimp_api` (read) and `bimp_api_write` (write) — edit `bimp-api.json`, restart, done
+- **Read-only mode** (`BIMP_MCP_READ_ONLY=true`) and tool annotations so clients can auto-approve reads and gate writes
+- **Utility tools** for bulk operations & analytics: `bimp_fetch_all` (with `fields`/`light` projection), `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle`, `bimp_sales_aggregate`
 - **6 MCP prompts** with ERP domain context, workflow guides, and data analysis patterns
 - **Auto-authentication** — direct login or service auth broker, transparent token refresh on 401
 - **Optional JSONL telemetry (off by default)** — opt in by setting `BIMP_MCP_LOG_FILE` to record every API call (latency, bytes, status)
@@ -96,29 +97,79 @@ Add to `claude_desktop_config.json` (Claude Desktop) or equivalent:
 
 ## Tools
 
-### Auto-generated (~135 tools)
+Generated operations (~135, from `bimp-api.json`, named `bimp_{entity}_{action}`) are not listed one by one. They are reached through three meta tools. Every operation is classified `read` or `write`: GET, `read*` actions and `primeCost`/`list`/`cursor`/`components`/`download` are reads; everything else is a write.
 
-Generated from `bimp-api.json` at startup. Naming: `bimp_{entity}_{action}`.
+```mermaid
+flowchart LR
+  subgraph Build time
+    D[app.bimpsoft.com/docs] -->|npm run spec:sync| U[bimp-api.json<br/>upstream, verbatim]
+    O[bimp-api.overlay.json<br/>ours-only ops]
+  end
+  U --> M[merge: overlay wins]
+  O --> M
+  M --> G[generator<br/>normalize allOf/anyOf · access · listShape · pagination]
+  G --> R[bimp_api · read]
+  G --> W[bimp_api_write · write]
+  G --> S[bimp_api_schema]
+  G --> F[bimp_fetch_all / utilities]
+  R & W & F --> C[BimpClient<br/>BimpApiError · read-only retry · redacted telemetry]
+  C --> B[(BIMP API)]
+```
 
-| Domain | Examples |
-|---|---|
-| **Sales** | `bimp_salesInvoice_readList`, `bimp_salesInvoice_create`, `bimp_invoiceForCustomerPayment_readList` |
-| **Inventory** | `bimp_nomenclature_readList`, `bimp_inventory_readList_cursor`, `bimp_movementOfInventories_create` |
-| **Finance** | `bimp_customerPayment_readList`, `bimp_supplierPayment_create`, `bimp_cashBox_readList` |
-| **Manufacturing** | `bimp_production_order_readList`, `bimp_production_assembly_create`, `bimp_specification_read` |
-| **Procurement** | `bimp_purchaseInvoice_readList`, `bimp_invoiceForSupplierPayment_create` |
-| **Reference Data** | `bimp_counterparty_readList`, `bimp_employee_readList`, `bimp_warehouse_readList` |
-| **Auth** | `bimp_auth_listCompanies`, `bimp_auth_switchCompany` |
+### Read tools
 
-### Utility tools
+Annotated `readOnlyHint: true`, safe to auto-approve.
 
 | Tool | Purpose |
 |---|---|
-| `bimp_fetch_all` | Auto-paginate any readList. Supports offset/count, cursor, page/pageSize. Optional `enrich` mode fetches full details per record. `fields=[...]` projects to chosen keys and `light=true` collapses nested objects to `{uuid,name}` to shrink large pages under the response-size limit. |
-| `bimp_batch_read` | Parallel read of full details for an array of UUIDs with configurable concurrency. |
-| `bimp_bulk_update` | Mass update records with batched concurrency and per-item error reporting. |
+| `bimp_api` | Call any **read** operation (`tool_name`, `params`). Optional `fields` / `light` shrink list results. Reads are retried on 429/502/503/504 and network errors. |
+| `bimp_api_schema` | Describe operations (parameters, response fields) by `tool_name` or `entity`. |
+| `bimp_auth_listCompanies` | List accessible companies. |
+| `bimp_fetch_all` | Auto-paginate any readList (offset, cursor, page). `enrich` fetches full details per record; `fields` / `light` project results. Accepts read operations only. |
+| `bimp_batch_read` | Parallel read of full details for an array of UUIDs. Accepts read operations only. |
 | `bimp_nomenclature_findByArticle` | Find nomenclature records by article/SKU with local filtering. |
-| `bimp_sales_aggregate` | Aggregate posted sales by product over a `period`, entirely server-side (paginate + enrich + group), returning a compact matrix instead of thousands of raw invoices. `mode`: `matrix` / `abc` (cumulative-revenue classes) / `seasonality` (seasonal shares + main seasons) / `all`. Designed for ABC and seasonality analysis. |
+| `bimp_sales_aggregate` | Server-side sales aggregation over a `period`: `matrix` / `abc` / `seasonality` / `all`. |
+| `bimp_nomenclatures_read`, `bimp_nomenclatures_readList` | Product cards with planning/accounting fields (extended, undocumented endpoint). |
+
+### Write tools
+
+Annotated `destructiveHint: true`, keep them on prompt. Hidden and rejected in read-only mode.
+
+| Tool | Purpose |
+|---|---|
+| `bimp_api_write` | Call any **write** operation (create, update, cancel, delete, ...). Never retried. |
+| `bimp_bulk_update` | Mass update with batched concurrency. Accepts only `update*` / `upsert` operations. |
+| `bimp_nomenclatures_upsert` | Create or update a product via the extended endpoint. |
+| `bimp_priceList_syncPrices` | Sync price list prices. |
+
+`bimp_auth_switchCompany` changes the session company, not ERP data. It is neither read-only nor destructive and stays available in read-only mode.
+
+Generated names such as `bimp_salesInvoice_readList` can still be called directly for backward compatibility, under the same read/write and read-only rules.
+
+### Read-only mode
+
+Set `BIMP_MCP_READ_ONLY=true` (or `1`) to make the server unable to change ERP data:
+
+- `bimp_api_write`, `bimp_bulk_update`, `bimp_nomenclatures_upsert` and `bimp_priceList_syncPrices` are not listed.
+- Write operations are rejected on every route (`bimp_api`, `bimp_api_write`, direct generated names, utilities) with `Write operations are disabled: server runs with BIMP_MCP_READ_ONLY=true.` and no request reaches BIMP.
+- It overrides `BIMP_MCP_WRITE_SPLIT`.
+
+Claude Code allowlist hint: allow `mcp__bimp__bimp_api` and the other read tools in your permissions, and leave `mcp__bimp__bimp_api_write` and the write utilities on prompt. This is safe only while `BIMP_MCP_WRITE_SPLIT` is on (see below).
+
+### `BIMP_MCP_WRITE_SPLIT` toggle
+
+Default on. Setting it to `false` or `0` brings back the v0.6 behaviour:
+
+| | `WRITE_SPLIT` on (default) | `WRITE_SPLIT=false` (legacy) |
+|---|---|---|
+| `bimp_api` | read operations only, `readOnlyHint: true` | read and write operations, `destructiveHint: true` |
+| `bimp_api_write` | listed | not listed, but still callable |
+
+Do not use the read-tool allowlist hint in legacy mode: `bimp_api` can write there.
+
+### Migrating from 0.6
+
+Writes moved from `bimp_api` to `bimp_api_write`: calling `bimp_api` with a create/update/cancel/delete operation now returns an error that names `bimp_api_write`. Update prompts and permission allowlists accordingly, or set `BIMP_MCP_WRITE_SPLIT=false` to keep the old behaviour. Tool results are now compact JSON (no indentation), and errors from BIMP carry the API's own message.
 
 ## Prompts
 
