@@ -1,7 +1,11 @@
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   generateTools,
   pathToToolName,
+  normalizeSchema,
+  classifyAccess,
+  detectListShape,
   type ToolDefinition,
 } from "../../src/tool-generator.js";
 
@@ -239,5 +243,192 @@ describe("generateTools", () => {
     expect(projectTool.metadata.path).toBe("/org2/projects/readDocuments");
     expect(projectTool.metadata.paginationType).toBe("none");
     expect(projectTool.inputSchema.required).toEqual(["pagination"]);
+  });
+});
+
+const turnoversSchema = {
+  allOf: [
+    {
+      type: "object",
+      properties: {
+        dateFrom: { type: "string" },
+        dateTo: { type: "string" },
+        warehouseUuids: { type: "array" },
+        nomenclatureUuids: { type: "array" },
+      },
+      required: ["dateFrom", "dateTo"],
+    },
+    {
+      type: "object",
+      properties: {
+        pagination: {
+          type: "object",
+          properties: { offset: { type: "integer" }, count: { type: "integer" } },
+        },
+      },
+      required: ["pagination"],
+    },
+  ],
+};
+
+describe("normalizeSchema", () => {
+  it("merges allOf filters + pagination", () => {
+    const n = normalizeSchema(turnoversSchema);
+    expect(Object.keys(n.properties)).toEqual([
+      "dateFrom",
+      "dateTo",
+      "warehouseUuids",
+      "nomenclatureUuids",
+      "pagination",
+    ]);
+    expect(n.required).toEqual(["dateFrom", "dateTo", "pagination"]);
+  });
+
+  it("resolves allOf nested inside anyOf", () => {
+    const n = normalizeSchema({
+      anyOf: [
+        {
+          allOf: [
+            {
+              allOf: [
+                {
+                  properties: {
+                    name: { type: "string" },
+                    unitOfMeasurementUuid: { type: "string" },
+                  },
+                  required: ["name", "unitOfMeasurementUuid"],
+                },
+                { properties: { fullName: {}, article: {} } },
+              ],
+            },
+          ],
+        },
+        { properties: { name: { type: "string" }, isKit: {} }, required: ["name"] },
+      ],
+    });
+    for (const k of ["name", "unitOfMeasurementUuid", "fullName", "article", "isKit"]) {
+      expect(n.properties).toHaveProperty(k);
+    }
+    expect(n.required).toEqual(["name"]);
+    expect(n.description).toContain("Accepts 2 shapes.");
+  });
+
+  it("strips HTML from nested descriptions", () => {
+    const n = normalizeSchema({
+      type: "object",
+      properties: {
+        x: {
+          type: "string",
+          description:
+            'obtainable from the <a href="https://x">/warehouse/api-readList</a> request &quot;x&quot;',
+        },
+      },
+    });
+    expect((n.properties.x as { description: string }).description).toBe(
+      'obtainable from the /warehouse/api-readList request "x"'
+    );
+  });
+});
+
+describe("generateTools with allOf bodies", () => {
+  it("detects offset pagination through allOf", () => {
+    const tools = generateTools({
+      paths: {
+        "/org2/inventory/api-readTurnovers": {
+          post: {
+            requestBody: {
+              content: { "application/json": { schema: turnoversSchema } },
+            },
+          },
+        },
+      },
+    } as never);
+    expect(tools[0].metadata.paginationType).toBe("offset");
+    expect(tools[0].inputSchema.required).toContain("dateFrom");
+  });
+
+  it("throws on duplicate tool names", () => {
+    expect(() =>
+      generateTools({
+        paths: {
+          "/org2/a-b/api-read": { post: {} },
+          "/org2/a_b/api-read": { post: {} },
+        },
+      } as never)
+    ).toThrow(/Duplicate tool name bimp_a_b_read/);
+  });
+
+  it("real spec: no op with a request body has an empty input schema", () => {
+    const spec = JSON.parse(readFileSync("bimp-api.json", "utf-8"));
+    const tools = generateTools(spec);
+    const empty = tools.filter((t) => {
+      const op = spec.paths[t.metadata.path][t.metadata.method.toLowerCase()];
+      return op.requestBody && Object.keys(t.inputSchema.properties).length === 0;
+    });
+    expect(empty.map((t) => t.name)).toEqual([]);
+  });
+
+  it("populates access, listShape, summary and responseSchema", () => {
+    const tools = generateTools({
+      paths: {
+        "/org2/x/api-readList": {
+          post: {
+            summary: "List x",
+            responses: {
+              "200": {
+                content: {
+                  "application/json": {
+                    schema: {
+                      properties: {
+                        data: { type: "object", properties: { rows: {} } },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        "/org2/x/api-cancel": { post: { description: "<b>Cancel</b> it" } },
+      },
+    } as never);
+    expect(tools[0].metadata.access).toBe("read");
+    expect(tools[0].metadata.listShape).toBe("rows");
+    expect(tools[0].metadata.summary).toBe("List x");
+    expect(tools[0].responseSchema).toBeDefined();
+    expect(tools[1].metadata.access).toBe("write");
+    expect(tools[1].metadata.listShape).toBe("none");
+    expect(tools[1].metadata.summary).toBe("Cancel it");
+    expect(tools[1].responseSchema).toBeUndefined();
+  });
+});
+
+describe("classifyAccess", () => {
+  const cases: Array<[string, string, string]> = [
+    ["GET", "/org2/inventory/api-readList/cursor", "read"],
+    ["GET", "/org2/inventory/kits/{kitGuid}/components", "read"],
+    ["POST", "/org2/webhooks/destinations/list", "read"],
+    ["POST", "/org2/nomenclature/api-primeCost", "read"],
+    ["POST", "/org2/projects/readDocuments", "read"],
+    ["POST", "/org2/salesInvoice/api-readByExternalId", "read"],
+    ["POST", "/org2/salesInvoice/api-cancel", "write"],
+    ["POST", "/org2/integrationSettings/api-create/v2", "write"],
+    ["POST", "/org2/integrationSettings/lastUploadDateChange", "write"],
+    ["POST", "/org2/counterparty/api-saveExternalId", "write"],
+    ["POST", "/org2/contracts/upsert", "write"],
+    ["POST", "/org2/foo/api-somethingNew", "write"],
+  ];
+  it.each(cases)("%s %s -> %s", (m, p, expected) => {
+    expect(classifyAccess(m, p)).toBe(expected);
+  });
+});
+
+describe("detectListShape", () => {
+  it("classifies response data shapes", () => {
+    expect(detectListShape({ type: "array" })).toBe("array");
+    expect(detectListShape({ type: "object", properties: { rows: {}, total: {} } })).toBe("rows");
+    expect(detectListShape({ type: "object", properties: { items: {}, next_cursor: {} } })).toBe("items");
+    expect(detectListShape({ type: "object", properties: { totalBalance: {} } })).toBe("none");
+    expect(detectListShape(undefined)).toBe("none");
   });
 });

@@ -1,9 +1,15 @@
+export type Access = "read" | "write";
+export type ListShape = "array" | "rows" | "items" | "none";
+
 export interface ToolMetadata {
   method: string;
   path: string;
   tag: string;
   paginationType: "offset" | "cursor" | "page" | "none";
   pathParams: string[];
+  access: Access;
+  listShape: ListShape;
+  summary: string;
 }
 
 export interface ToolDefinition {
@@ -14,7 +20,146 @@ export interface ToolDefinition {
     properties: Record<string, unknown>;
     required?: string[];
   };
+  /** Normalized 200-response `data` schema, when the operation declares one. */
+  responseSchema?: Record<string, unknown>;
   metadata: ToolMetadata;
+}
+
+type Obj = Record<string, unknown>;
+
+export interface NormalizedSchema {
+  type: "object";
+  properties: Record<string, unknown>;
+  required?: string[];
+  description?: string;
+}
+
+export function stripHtml(text: string): string {
+  return text
+    .replace(/<[^>]*>/g, "")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function isObj(v: unknown): v is Obj {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function deepMerge(a: unknown, b: unknown): unknown {
+  if (isObj(a) && isObj(b)) {
+    const out: Obj = { ...a };
+    for (const [k, v] of Object.entries(b)) {
+      out[k] = k in out ? deepMerge(out[k], v) : v;
+    }
+    return out;
+  }
+  if (Array.isArray(a) && Array.isArray(b) && a.every((x) => typeof x === "string")) {
+    return [...new Set([...a, ...b])];
+  }
+  return b;
+}
+
+function stripDescriptions(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripDescriptions);
+  if (!isObj(value)) return value;
+  const out: Obj = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] =
+      k === "description" && typeof v === "string"
+        ? stripHtml(v)
+        : stripDescriptions(v);
+  }
+  return out;
+}
+
+interface Flat {
+  properties: Obj;
+  required: string[];
+  description?: string;
+}
+
+function union(a: string[], b: string[]): string[] {
+  return [...new Set([...a, ...b])];
+}
+
+function flatten(schema: Obj): Flat {
+  let properties: Obj = isObj(schema.properties) ? { ...schema.properties } : {};
+  let required: string[] = Array.isArray(schema.required)
+    ? [...(schema.required as string[])]
+    : [];
+  let description =
+    typeof schema.description === "string" ? schema.description : undefined;
+
+  if (Array.isArray(schema.allOf)) {
+    for (const part of schema.allOf) {
+      if (!isObj(part)) continue;
+      const f = flatten(part);
+      properties = deepMerge(properties, f.properties) as Obj;
+      required = union(required, f.required);
+      description ??= f.description;
+    }
+  }
+
+  const variants = (
+    Array.isArray(schema.anyOf)
+      ? schema.anyOf
+      : Array.isArray(schema.oneOf)
+        ? schema.oneOf
+        : []
+  ).filter(isObj);
+  if (variants.length > 0) {
+    const flats = variants.map(flatten);
+    for (const f of flats) {
+      properties = deepMerge(properties, f.properties) as Obj;
+    }
+    if (flats.length === 1) {
+      required = union(required, flats[0].required);
+      description ??= flats[0].description;
+    } else {
+      const common = flats
+        .map((f) => f.required)
+        .reduce((acc, r) => acc.filter((x) => r.includes(x)));
+      required = union(required, common);
+      const note = `Accepts ${flats.length} shapes.`;
+      description = description ? `${description} ${note}` : note;
+    }
+  }
+
+  return { properties, required, description };
+}
+
+export function normalizeSchema(schema: Record<string, unknown>): NormalizedSchema {
+  const flat = flatten(schema);
+  const out: NormalizedSchema = {
+    type: "object",
+    properties: stripDescriptions(flat.properties) as Obj,
+  };
+  if (flat.required.length > 0) out.required = flat.required;
+  if (flat.description) out.description = stripHtml(flat.description);
+  return out;
+}
+
+const READ_SEGMENTS = new Set(["primeCost", "list", "cursor", "components", "download"]);
+
+export function classifyAccess(method: string, path: string): Access {
+  if (method.toUpperCase() === "GET") return "read";
+  const segments = path
+    .split("/")
+    .filter((seg) => seg && !/^\{.*\}$/.test(seg));
+  const last = (segments[segments.length - 1] ?? "").replace(/^api-/, "");
+  return /^read/.test(last) || READ_SEGMENTS.has(last) ? "read" : "write";
+}
+
+export function detectListShape(responseSchema: unknown): ListShape {
+  if (!isObj(responseSchema)) return "none";
+  if (responseSchema.type === "array") return "array";
+  const props = isObj(responseSchema.properties) ? responseSchema.properties : {};
+  if ("rows" in props) return "rows";
+  if ("items" in props) return "items";
+  return "none";
 }
 
 const EXCLUDED_PATHS = [
@@ -77,6 +222,7 @@ interface OpenAPISpec {
 
 interface OpenAPIOperation {
   tags?: string[];
+  summary?: string;
   description?: string;
   requestBody?: {
     content?: {
@@ -96,8 +242,27 @@ interface OpenAPIOperation {
   security?: Array<Record<string, unknown>>;
 }
 
+function getResponseData(op: OpenAPIOperation): Obj | undefined {
+  const res = op.responses?.["200"];
+  if (!isObj(res) || !isObj(res.content)) return undefined;
+  const json = res.content["application/json"];
+  if (!isObj(json) || !isObj(json.schema)) return undefined;
+  const props = json.schema.properties;
+  if (!isObj(props) || !isObj(props.data)) return undefined;
+  return props.data;
+}
+
+/** Normalize a response `data` schema; array/scalar types are kept as-is. */
+function normalizeResponse(data: Obj): Obj {
+  if (data.allOf || data.anyOf || data.oneOf) {
+    return normalizeSchema(data) as unknown as Obj;
+  }
+  return stripDescriptions(data) as Obj;
+}
+
 export function generateTools(spec: OpenAPISpec): ToolDefinition[] {
   const tools: ToolDefinition[] = [];
+  const seen = new Map<string, string>();
 
   for (const [path, methods] of Object.entries(spec.paths)) {
     if (EXCLUDED_PATHS.includes(path)) continue;
@@ -108,6 +273,11 @@ export function generateTools(spec: OpenAPISpec): ToolDefinition[] {
       const op = operation as OpenAPIOperation;
 
       const name = pathToToolName(path);
+      const previous = seen.get(name);
+      if (previous !== undefined) {
+        throw new Error(`Duplicate tool name ${name}: ${previous} and ${path}`);
+      }
+      seen.set(name, path);
       const tag = op.tags?.[0] ?? "Unknown";
       const description = op.description ?? `${method.toUpperCase()} ${path}`;
       const pathParams = extractPathParams(path);
@@ -127,11 +297,9 @@ export function generateTools(spec: OpenAPISpec): ToolDefinition[] {
         const bodySchema =
           op.requestBody?.content?.["application/json"]?.schema;
         if (bodySchema) {
-          properties = (bodySchema.properties ?? {}) as Record<
-            string,
-            unknown
-          >;
-          required = (bodySchema.required ?? []) as string[];
+          const normalized = normalizeSchema(bodySchema);
+          properties = normalized.properties;
+          required = normalized.required ? [...normalized.required] : [];
         }
       }
 
@@ -161,7 +329,11 @@ export function generateTools(spec: OpenAPISpec): ToolDefinition[] {
         inputSchema
       );
 
-      tools.push({
+      const rawData = getResponseData(op);
+      const responseSchema = rawData ? normalizeResponse(rawData) : undefined;
+      const summary = (op.summary ?? stripHtml(op.description ?? "")).slice(0, 160);
+
+      const tool: ToolDefinition = {
         name,
         description,
         inputSchema,
@@ -171,8 +343,13 @@ export function generateTools(spec: OpenAPISpec): ToolDefinition[] {
           tag,
           paginationType,
           pathParams,
+          access: classifyAccess(method, path),
+          listShape: detectListShape(responseSchema),
+          summary,
         },
-      });
+      };
+      if (responseSchema) tool.responseSchema = responseSchema;
+      tools.push(tool);
     }
   }
 

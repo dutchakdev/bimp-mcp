@@ -25,6 +25,9 @@ const nomenclatureReadList: ToolDefinition = {
     tag: "Nomenclature",
     paginationType: "offset",
     pathParams: [],
+    access: "read",
+    listShape: "none",
+    summary: "",
   },
 };
 
@@ -38,6 +41,9 @@ const nomenclatureRead: ToolDefinition = {
     tag: "Nomenclature",
     paginationType: "none",
     pathParams: [],
+    access: "read",
+    listShape: "none",
+    summary: "",
   },
 };
 
@@ -51,6 +57,9 @@ const nomenclatureUpdate: ToolDefinition = {
     tag: "Nomenclature",
     paginationType: "none",
     pathParams: [],
+    access: "write",
+    listShape: "none",
+    summary: "",
   },
 };
 
