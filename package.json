@@ -9,7 +9,8 @@
   },
   "files": [
     "dist",
-    "bimp-api.json"
+    "bimp-api.json",
+    "bimp-api.overlay.json"
   ],
   "scripts": {
     "start": "tsx src/index.ts",
@@ -21,6 +22,8 @@
     "test:functional": "vitest run --project functional",
     "test:all": "vitest run",
     "test:watch": "vitest --project unit",
+    "spec:sync": "tsx scripts/sync-spec.ts",
+    "spec:check": "tsx scripts/sync-spec.ts --check",
     "demo:nomenclatures": "tsx scripts/demo-nomenclatures.ts",
     "release": "./scripts/release.sh",
     "release:patch": "./scripts/release.sh patch",

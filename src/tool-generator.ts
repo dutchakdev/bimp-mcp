@@ -215,7 +215,7 @@ function extractPathParams(path: string): string[] {
   return params;
 }
 
-interface OpenAPISpec {
+export interface OpenAPISpec {
   paths: Record<string, Record<string, OpenAPIOperation>>;
   [key: string]: unknown;
 }

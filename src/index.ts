@@ -5,7 +5,6 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as z from "zod";
@@ -15,6 +14,7 @@ import { createUtilityTools } from "./utilities.js";
 import { createNomenclaturesTools } from "./nomenclatures-extended.js";
 import { createSalesAggregateTool } from "./sales-aggregate-tool.js";
 import { PROMPT_TEXTS } from "./prompts.js";
+import { loadSpec } from "./spec-loader.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -101,8 +101,10 @@ const config: BimpClientConfig =
         baseUrl: process.env.BIMP_BASE_URL,
       };
 
-const specPath = resolve(__dirname, "..", "bimp-api.json");
-const spec = JSON.parse(readFileSync(specPath, "utf-8"));
+const { spec, shadowed } = loadSpec(resolve(__dirname, ".."));
+for (const op of shadowed) {
+  console.error(`[bimp-mcp] overlay shadows upstream: ${op}`);
+}
 
 const client = new BimpClient(config);
 const generatedTools = generateTools(spec);

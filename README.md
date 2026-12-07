@@ -163,6 +163,34 @@ need file (CSV/XLSX) outputs.
 > API). For export-heavy data the non-UAH share can be large, so cross-currency ABC
 > is rate-sensitive; per-product seasonality is not.
 
+## Refreshing the API spec
+
+BIMP publishes its OpenAPI spec only inside the docs page (`https://app.bimpsoft.com/docs`).
+`bimp-api.json` holds that upstream spec verbatim; operations that exist only in our
+deployment live in `bimp-api.overlay.json` (each marked `x-bimp-private`). At startup the
+server merges both with `loadSpec`; the overlay wins per path + method, and any shadowed
+upstream operation is logged to stderr.
+
+```bash
+npm run spec:sync   # fetch the live spec, print a diff summary, overwrite bimp-api.json
+npm run spec:check  # same diff, no write; exits 1 on any added/removed/changed operation
+```
+
+The diff lists new and removed operations plus added/removed request (`req:`) and
+response (`res:`) fields, computed on normalized schemas. The `Spec drift` GitHub workflow
+runs `spec:check` every Monday (07:00 UTC) and on manual dispatch, writing the diff to the
+job summary; a failure is a signal to run `spec:sync` and review the diff.
+
+```mermaid
+flowchart LR
+  D[app.bimpsoft.com/docs] -->|npm run spec:sync| U[bimp-api.json<br/>upstream, verbatim]
+  O[bimp-api.overlay.json<br/>ours-only ops]
+  U --> M[merge: overlay wins]
+  O --> M
+  M --> G[tool generator]
+  G --> T[MCP tools]
+```
+
 ## Testing
 
 ```bash
