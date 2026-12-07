@@ -10,12 +10,9 @@ import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { BimpClient, type BimpClientConfig } from "./client.js";
 import { generateTools, type ToolDefinition } from "./tool-generator.js";
-import { createUtilityTools } from "./utilities.js";
-import { createNomenclaturesTools } from "./nomenclatures-extended.js";
-import { createSalesAggregateTool } from "./sales-aggregate-tool.js";
-import { createInventoryTurnoversTool } from "./inventory-turnovers-tool.js";
 import { buildToolList, handleToolCall, parseFlags, type ServerContext } from "./server-tools.js";
 import { PROMPT_TEXTS } from "./prompts.js";
+import { buildUtilities } from "./build-utilities.js";
 import { loadSpec } from "./spec-loader.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -53,12 +50,7 @@ const ctx: ServerContext = {
   client,
   tools: generatedTools,
   toolMap,
-  utilities: [
-    ...createUtilityTools(client, toolMap),
-    createSalesAggregateTool(client),
-    createInventoryTurnoversTool(client, toolMap),
-    ...createNomenclaturesTools(client),
-  ],
+  utilities: buildUtilities(client, toolMap),
   ...parseFlags(process.env),
 };
 

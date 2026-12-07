@@ -25,6 +25,14 @@ export default defineConfig({
           setupFiles: ["tests/setup-env.ts"],
         },
       },
+      {
+        test: {
+          name: "live",
+          include: ["tests/live/**/*.test.ts"],
+          testTimeout: 120_000,
+          setupFiles: ["tests/setup-env.ts"],
+        },
+      },
     ],
   },
 });

@@ -1,6 +1,6 @@
 {
   "name": "bimp-mcp",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "MCP server for BIMP ERP API — ~140 tools dynamically generated from OpenAPI spec, plus planning/accounting fields and bulk operations",
   "type": "module",
   "main": "dist/index.js",
@@ -21,9 +21,11 @@
     "test:integration": "vitest run --project integration",
     "test:functional": "vitest run --project functional",
     "test:all": "vitest run",
+    "test:live": "vitest run --project live",
     "test:watch": "vitest --project unit",
     "spec:sync": "tsx scripts/sync-spec.ts",
     "spec:check": "tsx scripts/sync-spec.ts --check",
+    "smoke:readonly": "npm run build && tsx --env-file=.env scripts/smoke-readonly.ts",
     "demo:nomenclatures": "tsx scripts/demo-nomenclatures.ts",
     "release": "./scripts/release.sh",
     "release:patch": "./scripts/release.sh patch",
@@ -39,13 +41,16 @@
     "claude",
     "ai-tools"
   ],
+  "engines": {
+    "node": ">=20"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/dutchakdev/bimp-mcp.git"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "node-fetch": "^3.3.2",
     "zod": "^3.25.0"
   },
