@@ -131,6 +131,28 @@ Annotated `readOnlyHint: true`, safe to auto-approve.
 | `bimp_sales_aggregate` | Server-side sales aggregation over a `period`: `matrix` / `abc` / `seasonality` / `all`. |
 | `bimp_nomenclatures_read`, `bimp_nomenclatures_readList` | Product cards with planning/accounting fields (extended, undocumented endpoint). |
 
+### Discovering parameters
+
+`bimp_api_schema` tells an agent how to call an operation without loading ~250 tool schemas. Pass `tool_name` for one operation (parameters up to 3 levels deep, required flags, enums, `data` response fields up to 2 levels), or `entity` to list an entity's operations (`-` and `_` are interchangeable). `tool_name` wins if both are given. It is metadata only, never calls the API, and works for write operations in every mode, including read-only.
+
+```json
+{ "tool_name": "bimp_inventory_readTurnovers" }
+```
+
+```json
+{
+  "tool": "bimp_inventory_readTurnovers", "access": "read", "pagination": "offset", "listShape": "array",
+  "params": [
+    { "name": "dateFrom", "type": "string", "required": true, "description": "First day of the period (YYYY-MM-DD), included" },
+    { "name": "pagination", "type": "object", "required": true,
+      "children": [{ "name": "offset", "type": "number", "required": true }, { "name": "count", "type": "number", "required": true }] }
+  ],
+  "response": ["warehouse.uuid", "warehouse.name", "quantity.sale", "cost.closing"]
+}
+```
+
+(Excerpt; descriptions are HTML-stripped and capped at 120 characters.)
+
 ### Write tools
 
 Annotated `destructiveHint: true`, keep them on prompt. Hidden and rejected in read-only mode.

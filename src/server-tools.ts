@@ -3,6 +3,7 @@ import type { BimpClient } from "./client.js";
 import { BimpApiError } from "./errors.js";
 import { getListItems } from "./list-shape.js";
 import type { Access, ToolDefinition } from "./tool-generator.js";
+import { describeEntity, describeOperation, listEntities } from "./schema-describe.js";
 import { project, type UtilityTool } from "./utilities.js";
 
 /**
@@ -277,6 +278,24 @@ function unknownTool(ctx: ServerContext, name: string): CallToolResult {
   );
 }
 
+/** Metadata only (never calls the API), available in every mode. `tool_name` wins over `entity`. */
+function describeSchema(ctx: ServerContext, args: Record<string, unknown>): CallToolResult {
+  const toolName = typeof args.tool_name === "string" ? args.tool_name : "";
+  const entity = typeof args.entity === "string" ? args.entity : "";
+  if (toolName) {
+    const def = ctx.toolMap.get(toolName);
+    return def ? text(formatResult(describeOperation(def))) : unknownTool(ctx, toolName);
+  }
+  if (entity) {
+    const operations = describeEntity(entity, ctx.tools);
+    if (operations.length > 0) return text(formatResult({ entity, operations }));
+    const suggestions = suggestToolNames(entity, listEntities(ctx.tools), 10);
+    const didYouMean = suggestions.length > 0 ? ` Did you mean: ${suggestions.join(", ")}?` : "";
+    return text(`Unknown entity: ${entity}.${didYouMean}`, true);
+  }
+  return text("Provide tool_name or entity.", true);
+}
+
 type Entry = "bimp_api" | "bimp_api_write" | "direct";
 
 /** Executes one generated operation. The single path to client.request for generated ops. */
@@ -335,7 +354,7 @@ export async function handleToolCall(
       return text(`Switched to company: ${args.codeOrUuid}`);
     }
     if (name === "bimp_api_schema") {
-      return text("bimp_api_schema is not implemented yet", true);
+      return describeSchema(ctx, args);
     }
 
     const utility = ctx.utilities.find((t) => t.name === name);
