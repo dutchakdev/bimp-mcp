@@ -10,6 +10,20 @@ export type SummaryRow = {
   totalBytes: number; errors: number;
 };
 
+const SENSITIVE_KEY = /secret|password|token|authorization|authkey|extraheaders/i;
+
+export function redactParams(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactParams);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = SENSITIVE_KEY.test(k) ? "***" : redactParams(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function logRequest(entry: LogEntry): void {
   const file = process.env.BIMP_MCP_LOG_FILE;
   if (!file) return;

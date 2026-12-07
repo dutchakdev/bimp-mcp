@@ -1,0 +1,169 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { existsSync, rmSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BimpClient } from "../../src/client.js";
+import { BimpApiError } from "../../src/errors.js";
+
+const mockFetch = vi.fn();
+vi.stubGlobal("fetch", mockFetch);
+
+const PATH = "/org2/salesInvoice/api-readList";
+
+function newClient(retryBaseMs = 0): BimpClient {
+  return new BimpClient({
+    email: "test@test.com",
+    password: "pass",
+    companyCode: "000001",
+    retryBaseMs,
+  });
+}
+
+function mockLogin(): void {
+  mockFetch
+    .mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ success: true, data: { accessToken: "at", refreshToken: "rt" } }),
+    })
+    .mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ success: true, data: { companyAccessToken: "cat" } }),
+    });
+}
+
+function errResp(status: number, body: string, headers: Record<string, string> = {}) {
+  return {
+    ok: false,
+    status,
+    headers: { get: (k: string) => headers[k.toLowerCase()] ?? null },
+    text: async () => body,
+    json: async () => JSON.parse(body),
+  };
+}
+
+const okResp = {
+  ok: true,
+  status: 200,
+  json: async () => ({ success: true, data: [] }),
+};
+
+const apiCalls = () =>
+  mockFetch.mock.calls.filter((c) => !String(c[0]).includes("/org2/auth/"));
+
+describe("BimpClient error bodies and retry", () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+    mockLogin();
+  });
+
+  it("400 surfaces BIMP validation messages", async () => {
+    mockFetch.mockResolvedValueOnce(
+      errResp(
+        400,
+        '{"success":false,"errors":[{"message":"body must have required property \'period\'"}],"warnings":[]}'
+      )
+    );
+    const err = (await newClient().request("POST", PATH, {}).catch((e: unknown) => e)) as BimpApiError;
+    expect(err).toBeInstanceOf(BimpApiError);
+    expect(err.status).toBe(400);
+    expect(err.message).toContain("body must have required property 'period'");
+    expect(err.errors).toEqual(["body must have required property 'period'"]);
+  });
+
+  it("non-JSON error body is included, truncated", async () => {
+    const html = "<" + "x".repeat(999);
+    mockFetch.mockResolvedValueOnce(errResp(502, html));
+    const err = (await newClient().request("POST", PATH, {}).catch((e: unknown) => e)) as BimpApiError;
+    expect(err).toBeInstanceOf(BimpApiError);
+    expect(err.message).toContain(html.slice(0, 300));
+    expect(err.message).not.toContain(html.slice(0, 301));
+    expect(err.message.length).toBeLessThan(450);
+  });
+
+  it("retry: true retries 503 then succeeds", async () => {
+    mockFetch.mockResolvedValueOnce(errResp(503, "busy")).mockResolvedValueOnce(okResp);
+    await expect(newClient().request("POST", PATH, {}, { retry: true })).resolves.toEqual({
+      success: true,
+      data: [],
+    });
+    expect(apiCalls()).toHaveLength(2);
+  });
+
+  it("retry: true gives up after 3 attempts", async () => {
+    mockFetch.mockResolvedValue(errResp(503, "busy"));
+    const err = (await newClient().request("POST", PATH, {}, { retry: true }).catch((e: unknown) => e)) as BimpApiError;
+    expect(err).toBeInstanceOf(BimpApiError);
+    expect(err.status).toBe(503);
+    expect(apiCalls()).toHaveLength(3);
+  });
+
+  it("retry: true retries network errors", async () => {
+    mockFetch
+      .mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockResolvedValueOnce(okResp);
+    await expect(newClient().request("POST", PATH, {}, { retry: true })).resolves.toBeDefined();
+    expect(apiCalls()).toHaveLength(2);
+  });
+
+  it("writes are never retried (Review Focus 2)", async () => {
+    const abort = Object.assign(new Error("aborted"), { name: "AbortError" });
+    mockFetch.mockRejectedValue(abort);
+    await expect(newClient().request("POST", "/org2/salesInvoice/api-create", {})).rejects.toBe(
+      abort
+    );
+    expect(apiCalls()).toHaveLength(1);
+  });
+
+  it("does not retry non-retryable statuses even with retry: true", async () => {
+    mockFetch.mockResolvedValue(errResp(400, "{}"));
+    await expect(newClient().request("POST", PATH, {}, { retry: true })).rejects.toBeInstanceOf(
+      BimpApiError
+    );
+    expect(apiCalls()).toHaveLength(1);
+  });
+
+  describe("Retry-After", () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it("Retry-After is capped at 10s", async () => {
+      mockFetch
+        .mockResolvedValueOnce(errResp(429, "slow down", { "retry-after": "30" }))
+        .mockResolvedValueOnce(okResp);
+      const p = newClient(500).request("POST", PATH, {}, { retry: true });
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(apiCalls()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(p).resolves.toBeDefined();
+      expect(apiCalls()).toHaveLength(2);
+    });
+  });
+});
+
+describe("telemetry redaction in the client", () => {
+  const file = join(tmpdir(), `bimp-mcp-redact-${process.pid}.jsonl`);
+  beforeEach(() => {
+    mockFetch.mockReset();
+    mockLogin();
+    process.env.BIMP_MCP_LOG_FILE = file;
+    rmSync(file, { force: true });
+  });
+  afterEach(() => {
+    delete process.env.BIMP_MCP_LOG_FILE;
+    rmSync(file, { force: true });
+  });
+
+  it("logRequest writes redacted params", async () => {
+    mockFetch.mockResolvedValueOnce(okResp);
+    await newClient().request("POST", "/org2/webhook/api-upsert", {
+      secret: "s",
+      url: "u",
+      extraHeaders: { X: "y" },
+    });
+    expect(existsSync(file)).toBe(true);
+    const line = readFileSync(file, "utf-8");
+    expect(line).not.toContain('\\"s\\"');
+    expect(line).toContain("***");
+    expect(line).toContain("u");
+  });
+});

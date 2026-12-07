@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { existsSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { summarize, logRequest, type LogEntry } from "../../src/request-log.js";
+import { summarize, logRequest, redactParams, type LogEntry } from "../../src/request-log.js";
 
 function line(e: Partial<LogEntry>): string {
   const full: LogEntry = {
@@ -65,5 +65,30 @@ describe("logRequest (disabled by default)", () => {
     rmSync(file);
     if (saved === undefined) delete process.env.BIMP_MCP_LOG_FILE;
     else process.env.BIMP_MCP_LOG_FILE = saved;
+  });
+});
+
+describe("redactParams", () => {
+  it("redactParams hides nested secrets (Review Focus 5)", () => {
+    expect(
+      redactParams({
+        url: "u",
+        secret: "s",
+        extraHeaders: { X: "y" },
+        items: [{ password: "p", name: "n" }],
+        accessToken: "t",
+      })
+    ).toEqual({
+      url: "u",
+      secret: "***",
+      extraHeaders: "***",
+      items: [{ password: "***", name: "n" }],
+      accessToken: "***",
+    });
+  });
+
+  it("passes primitives and null through", () => {
+    expect(redactParams(null)).toBeNull();
+    expect(redactParams(5)).toBe(5);
   });
 });

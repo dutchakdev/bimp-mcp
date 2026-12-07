@@ -197,7 +197,7 @@ describe("BimpClient", () => {
 
     await expect(
       client.request("POST", "/org2/nomenclature/api-readList", {})
-    ).rejects.toThrow("BIMP API error: 403 on POST /org2/nomenclature/api-readList");
+    ).rejects.toThrow("BIMP 403 POST /org2/nomenclature/api-readList");
     expect(mockFetch).toHaveBeenCalledTimes(3);
   });
 

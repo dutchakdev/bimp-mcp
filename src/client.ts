@@ -1,5 +1,6 @@
 import nodeFetch from "node-fetch";
-import { logRequest } from "./request-log.js";
+import { logRequest, redactParams } from "./request-log.js";
+import { toBimpApiError } from "./errors.js";
 
 function _fetch(url: string | URL, init?: RequestInit): Promise<Response> {
   const fn =
@@ -16,6 +17,7 @@ export interface DirectBimpClientConfig {
   companyCode: string;
   baseUrl?: string;
   timeout?: number;
+  retryBaseMs?: number;
 }
 
 export interface ServiceBimpClientConfig {
@@ -24,6 +26,7 @@ export interface ServiceBimpClientConfig {
   authKey: string;
   baseUrl?: string;
   timeout?: number;
+  retryBaseMs?: number;
 }
 
 export type BimpClientConfig = DirectBimpClientConfig | ServiceBimpClientConfig;
@@ -59,13 +62,45 @@ type BimpFetch = (
   timeout?: number
 ) => Promise<Response>;
 
+interface RequestResult {
+  ok: boolean;
+  status: number;
+  data: unknown;
+  errorBody: string;
+  retryAfter: string | null;
+}
+
+const MAX_ATTEMPTS = 3;
+const MAX_RETRY_AFTER_MS = 10_000;
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+
+/** Wraps a rejected fetch (network failure or timeout) so only transport errors are retried. */
+class TransportError extends Error {
+  constructor(readonly cause: unknown) {
+    super("BIMP transport error");
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readBodyText(resp: Response): Promise<string> {
+  try {
+    if (typeof resp.text === "function") return await resp.text();
+    return JSON.stringify(await resp.json());
+  } catch {
+    return "";
+  }
+}
+
 interface TokenResponse {
   accessToken: string;
   version: number;
 }
 
 export class BimpClient {
-  private config: { baseUrl: string; timeout: number };
+  private config: { baseUrl: string; timeout: number; retryBaseMs: number };
   private authProvider: AuthProvider;
   private readonly mode: "direct" | "service";
 
@@ -73,6 +108,7 @@ export class BimpClient {
     this.config = {
       baseUrl: config.baseUrl ?? "https://app.bimpsoft.com",
       timeout: config.timeout ?? 30_000,
+      retryBaseMs: config.retryBaseMs ?? 500,
     };
     this.authProvider = createAuthProvider(config, this.rawFetch.bind(this), this.config.timeout);
     this.mode = config.authProvider === "service" ? "service" : "direct";
@@ -82,29 +118,66 @@ export class BimpClient {
     method: string,
     path: string,
     params: Record<string, unknown> = {},
-    options?: { timeout?: number }
+    options?: { timeout?: number; retry?: boolean }
   ): Promise<unknown> {
     const start = Date.now();
-    const token = await this.authProvider.getCompanyAccessToken();
-    const result = await this.executeRequest(method, path, params, token, options?.timeout);
+    const maxAttempts = options?.retry ? MAX_ATTEMPTS : 1;
+    let token = await this.authProvider.getCompanyAccessToken();
 
-    if (this.authProvider.isRejectedTokenStatus(result.status)) {
-      await this.authProvider.handleRejectedToken(token, { path });
-      const retryToken = await this.authProvider.getCompanyAccessToken();
-      const retry = await this.executeRequest(method, path, params, retryToken, options?.timeout);
-      const finalStatus = retry.status;
-      logRequest(entryFor(method, path, params, finalStatus, start, retry.data));
-      if (!retry.ok) {
-        throw new Error(`BIMP API error: ${retry.status} on ${method} ${path}`);
+    for (let attempt = 1; ; attempt++) {
+      let result: RequestResult;
+      try {
+        ({ result, token } = await this.sendWithTokenRefresh(
+          method, path, params, token, options?.timeout
+        ));
+      } catch (err) {
+        if (err instanceof TransportError) {
+          if (attempt < maxAttempts) {
+            await sleep(this.backoffMs(attempt, undefined));
+            continue;
+          }
+          throw err.cause;
+        }
+        throw err;
       }
-      return retry.data;
-    }
 
-    logRequest(entryFor(method, path, params, result.status, start, result.data));
-    if (!result.ok) {
-      throw new Error(`BIMP API error: ${result.status} on ${method} ${path}`);
+      if (attempt < maxAttempts && RETRYABLE_STATUSES.has(result.status)) {
+        await sleep(this.backoffMs(attempt, result.retryAfter));
+        continue;
+      }
+
+      logRequest(entryFor(method, path, params, result.status, start, result.data));
+      if (!result.ok) {
+        throw toBimpApiError(result.status, method, path, result.errorBody);
+      }
+      return result.data;
     }
-    return result.data;
+  }
+
+  private backoffMs(attempt: number, retryAfter: string | null | undefined): number {
+    const seconds = retryAfter ? Number(retryAfter) : NaN;
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+    }
+    const base = this.config.retryBaseMs * 2 ** (attempt - 1);
+    return base + Math.floor(Math.random() * (base / 4 + 1));
+  }
+
+  private async sendWithTokenRefresh(
+    method: string,
+    path: string,
+    params: Record<string, unknown>,
+    token: CompanyAccessToken,
+    timeout?: number
+  ): Promise<{ result: RequestResult; token: CompanyAccessToken }> {
+    const result = await this.executeRequest(method, path, params, token, timeout);
+    if (!this.authProvider.isRejectedTokenStatus(result.status)) {
+      return { result, token };
+    }
+    await this.authProvider.handleRejectedToken(token, { path });
+    const newToken = await this.authProvider.getCompanyAccessToken();
+    const retried = await this.executeRequest(method, path, params, newToken, timeout);
+    return { result: retried, token: newToken };
   }
 
   async switchCompany(codeOrUuid: string): Promise<void> {
@@ -138,21 +211,37 @@ export class BimpClient {
     params: Record<string, unknown>,
     token: CompanyAccessToken,
     timeout?: number
-  ): Promise<{ ok: boolean; status: number; data: unknown }> {
-    const resp = await this.rawFetch(
-      method,
-      pathTemplate,
-      params,
-      { "access-token": token.accessToken },
-      timeout
-    );
+  ): Promise<RequestResult> {
+    let resp: Response;
+    try {
+      resp = await this.rawFetch(
+        method,
+        pathTemplate,
+        params,
+        { "access-token": token.accessToken },
+        timeout
+      );
+    } catch (err) {
+      throw new TransportError(err);
+    }
+    const retryAfter = resp.headers?.get?.("retry-after") ?? null;
 
     if (this.authProvider.isRejectedTokenStatus(resp.status)) {
-      return { ok: false, status: resp.status, data: null };
+      return { ok: false, status: resp.status, data: null, errorBody: "", retryAfter };
+    }
+
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: resp.status,
+        data: null,
+        errorBody: await readBodyText(resp),
+        retryAfter,
+      };
     }
 
     const json = (await resp.json()) as unknown;
-    return { ok: resp.ok, status: resp.status, data: json };
+    return { ok: true, status: resp.status, data: json, errorBody: "", retryAfter };
   }
 
   private async rawFetch(
@@ -224,7 +313,7 @@ function entryFor(
   return {
     ts: new Date(start).toISOString(),
     method, path,
-    params: JSON.stringify(params).slice(0, 300),
+    params: JSON.stringify(redactParams(params)).slice(0, 300),
     status, latencyMs: Date.now() - start, bytes,
   };
 }
