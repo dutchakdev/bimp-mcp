@@ -432,3 +432,46 @@ describe("detectListShape", () => {
     expect(detectListShape(undefined)).toBe("none");
   });
 });
+
+describe("description sanitization", () => {
+  it("strips HTML from GET query param descriptions", () => {
+    const tools = generateTools({
+      paths: {
+        "/org2/x/api-read": {
+          get: {
+            parameters: [
+              {
+                in: "query",
+                name: "q",
+                schema: {
+                  type: "string",
+                  description: '<a href="x">/warehouse/api-readList</a> &quot;q&quot;',
+                },
+              },
+            ],
+          },
+        },
+      },
+    } as never);
+    expect(
+      (tools[0].inputSchema.properties.q as { description: string }).description
+    ).toBe('/warehouse/api-readList "q"');
+  });
+
+  it("strips HTML from tool description and summary", () => {
+    const tools = generateTools({
+      paths: {
+        "/org2/x/api-read": {
+          post: {
+            summary: '<b>Read</b> &quot;x&quot;',
+            description: '<p>See <a href="y">z</a> &quot;x&quot;</p>',
+          },
+        },
+      },
+    } as never);
+    for (const text of [tools[0].description, tools[0].metadata.summary]) {
+      expect(text).not.toMatch(/<|&quot;/);
+    }
+    expect(tools[0].metadata.summary).toBe('Read "x"');
+  });
+});

@@ -279,7 +279,9 @@ export function generateTools(spec: OpenAPISpec): ToolDefinition[] {
       }
       seen.set(name, path);
       const tag = op.tags?.[0] ?? "Unknown";
-      const description = op.description ?? `${method.toUpperCase()} ${path}`;
+      const description = stripHtml(
+        op.description ?? `${method.toUpperCase()} ${path}`
+      );
       const pathParams = extractPathParams(path);
 
       let properties: Record<string, unknown> = {};
@@ -290,7 +292,13 @@ export function generateTools(spec: OpenAPISpec): ToolDefinition[] {
           (p) => p.in === "query" && p.name !== "accept-language"
         );
         for (const param of params) {
-          properties[param.name] = param.schema ?? { type: "string" };
+          const paramSchema = (stripDescriptions(
+            param.schema ?? { type: "string" }
+          ) ?? {}) as Obj;
+          if (param.description && !paramSchema.description) {
+            paramSchema.description = stripHtml(param.description);
+          }
+          properties[param.name] = paramSchema;
           if (param.required) required.push(param.name);
         }
       } else {
@@ -331,7 +339,7 @@ export function generateTools(spec: OpenAPISpec): ToolDefinition[] {
 
       const rawData = getResponseData(op);
       const responseSchema = rawData ? normalizeResponse(rawData) : undefined;
-      const summary = (op.summary ?? stripHtml(op.description ?? "")).slice(0, 160);
+      const summary = stripHtml(op.summary ?? op.description ?? "").slice(0, 160);
 
       const tool: ToolDefinition = {
         name,
