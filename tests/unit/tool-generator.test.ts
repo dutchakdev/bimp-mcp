@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { loadSpec } from "../../src/spec-loader.js";
 import {
   generateTools,
   pathToToolName,
@@ -8,6 +10,8 @@ import {
   detectListShape,
   type ToolDefinition,
 } from "../../src/tool-generator.js";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 describe("pathToToolName", () => {
   it("converts standard POST path", () => {
@@ -359,7 +363,7 @@ describe("generateTools with allOf bodies", () => {
   });
 
   it("real spec: no op with a request body has an empty input schema", () => {
-    const spec = JSON.parse(readFileSync("bimp-api.json", "utf-8"));
+    const { spec } = loadSpec(ROOT);
     const tools = generateTools(spec);
     const empty = tools.filter((t) => {
       const op = spec.paths[t.metadata.path][t.metadata.method.toLowerCase()];

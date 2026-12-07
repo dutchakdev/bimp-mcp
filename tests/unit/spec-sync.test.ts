@@ -5,7 +5,13 @@ import {
   diffSpecs,
   renderDiffMarkdown,
 } from "../../src/spec-sync.js";
-import type { OpenAPISpec } from "../../src/spec-loader.js";
+import { loadSpec, type OpenAPISpec } from "../../src/spec-loader.js";
+import { generateTools } from "../../src/tool-generator.js";
+import { readFileSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 function dummyPaths(n: number): Record<string, unknown> {
   const paths: Record<string, unknown> = {};
@@ -91,5 +97,38 @@ describe("diffSpecs", () => {
   it("renderDiffMarkdown first line", () => {
     const md = renderDiffMarkdown(diffSpecs(prev, next));
     expect(md.split("\n")[0]).toBe("+1 new, −1 removed, 1 changed");
+  });
+});
+
+describe("real overlay", () => {
+  it("loadSpec exposes the private ops as tools with correct access", () => {
+    const { spec } = loadSpec(ROOT);
+    const tools = generateTools(spec);
+    const access = (name: string) => tools.find((t) => t.name === name)?.metadata.access;
+    expect(access("bimp_contracts_read")).toBe("read");
+    expect(access("bimp_contracts_upsert")).toBe("write");
+    expect(access("bimp_projects_readDocuments")).toBe("read");
+    for (const [p, m] of [
+      ["/org2/contracts/read", "post"],
+      ["/org2/contracts/upsert", "post"],
+      ["/org2/projects/readDocuments", "post"],
+    ]) {
+      expect((spec.paths[p][m] as Record<string, unknown>)["x-bimp-private"]).toBe(true);
+    }
+  });
+
+  it("overlay ops are never reported as removed against upstream", () => {
+    const upstream = JSON.parse(
+      readFileSync(resolve(ROOT, "bimp-api.json"), "utf-8")
+    ) as OpenAPISpec;
+    const diff = diffSpecs(upstream, loadSpec(ROOT).spec);
+    expect(diff.removed).toEqual([]);
+    expect(diff.added).toEqual(
+      expect.arrayContaining([
+        "POST /org2/contracts/read",
+        "POST /org2/contracts/upsert",
+        "POST /org2/projects/readDocuments",
+      ])
+    );
   });
 });

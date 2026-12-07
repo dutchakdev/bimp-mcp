@@ -3,7 +3,7 @@ import { BimpClient } from "../../src/client.js";
 import { generateTools } from "../../src/tool-generator.js";
 import { createUtilityTools } from "../../src/utilities.js";
 import { createNomenclaturesTools } from "../../src/nomenclatures-extended.js";
-import { readFileSync } from "node:fs";
+import { loadSpec } from "../../src/spec-loader.js";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,9 +16,7 @@ const client = new BimpClient({
   baseUrl: process.env.BIMP_BASE_URL,
 });
 
-const spec = JSON.parse(
-  readFileSync(resolve(__dirname, "../../bimp-api.json"), "utf-8")
-);
+const { spec } = loadSpec(resolve(__dirname, "../.."));
 const tools = generateTools(spec);
 const toolMap = new Map(tools.map((t) => [t.name, t]));
 const utilityTools = createUtilityTools(client, toolMap);
