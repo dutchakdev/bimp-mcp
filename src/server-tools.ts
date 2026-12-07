@@ -1,6 +1,6 @@
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { BimpClient } from "./client.js";
-import { BimpApiError } from "./errors.js";
+import { BimpApiError, READ_ONLY_COPY, WriteRouteError } from "./errors.js";
 import { getListItems } from "./list-shape.js";
 import type { Access, ToolDefinition } from "./tool-generator.js";
 import { describeEntity, describeOperation, listEntities } from "./schema-describe.js";
@@ -52,8 +52,6 @@ export function parseFlags(
 export function modeLine(flags: { readOnly: boolean; writeSplit: boolean }): string {
   return `bimp-mcp: mode=${flags.writeSplit ? "split" : "legacy"} read-only=${flags.readOnly}`;
 }
-
-const READ_ONLY_COPY = "Write operations are disabled: server runs with BIMP_MCP_READ_ONLY=true.";
 const SCHEMA_HINT = "Use bimp_api_schema to see an operation's parameters.";
 
 const READ_ANNOTATIONS = { readOnlyHint: true };
@@ -204,8 +202,10 @@ export function buildToolList(ctx: ServerContext): Tool[] {
       "Filter by date: {periodable:[\"2026-01-01T00:00:00.000Z\",\"2026-12-31T23:59:59.000Z\"]}\n" +
       SCHEMA_HINT
     : "Call a read-only BIMP ERP API endpoint. " +
-      "tool_name is bimp_{entity}_{action}, e.g. bimp_specification_readList, bimp_nomenclature_read. " +
-      "Write operations live in bimp_api_write.\n\n" +
+      "tool_name is bimp_{entity}_{action}, e.g. bimp_specification_readList, bimp_salesInvoice_read. " +
+      (readOnly
+        ? "Write operations are disabled (BIMP_MCP_READ_ONLY=true).\n\n"
+        : "Write operations live in bimp_api_write.\n\n") +
       "Available entities and actions:\n" +
       buildCatalog(tools, "read") +
       "\n\nCommon params: readList needs {pagination:{offset:0,count:100}}, read needs {uuid}. " +
@@ -436,6 +436,11 @@ export async function handleToolCall(
     return await executeOp(ctx, "direct", name, args);
   } catch (error) {
     if (error instanceof BimpApiError) return text(error.message, true);
+    if (error instanceof WriteRouteError) {
+      // Name the route that accepts writes in this mode (none when read-only).
+      const writeTool = ctx.readOnly ? null : ctx.writeSplit ? "bimp_api_write" : "bimp_api";
+      return text(`Error: ${error.render(writeTool)}`, true);
+    }
     const message = error instanceof Error ? error.message : String(error);
     return text(`Error: ${message}`, true);
   }

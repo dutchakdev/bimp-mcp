@@ -123,6 +123,21 @@ describe("tool list", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it("bimp_api description names the write route per mode and uses a real example (M1)", () => {
+    const split = buildToolList(makeCtx()).find((t) => t.name === "bimp_api")!.description!;
+    expect(split).toContain("Write operations live in bimp_api_write.");
+    const ro = buildToolList(makeCtx({ readOnly: true })).find((t) => t.name === "bimp_api")!.description!;
+    expect(ro).not.toContain("bimp_api_write");
+    expect(ro).toContain("Write operations are disabled (BIMP_MCP_READ_ONLY=true).");
+    for (const d of [split, ro]) {
+      expect(d).toContain("bimp_salesInvoice_read");
+      expect(d).not.toContain("bimp_nomenclature_read");
+    }
+    const batch = makeCtx().utilities.find((t) => t.name === "bimp_batch_read")!;
+    const toolProp = batch.inputSchema.properties.tool as { description: string };
+    expect(toolProp.description).toBe("Name of a read tool (e.g. bimp_salesInvoice_read)");
+  });
+
   it("read-only overrides legacy", async () => {
     const ctx = makeCtx({ writeSplit: false, readOnly: true });
     expect(buildToolList(ctx)).toHaveLength(11);
@@ -372,6 +387,28 @@ describe("utility access guards", () => {
     const r = await handleToolCall(ctx, "bimp_inventory_turnovers", { dateFrom: "2026-11-01", dateTo: "2026-11-30" });
     expect(r.isError).toBe(true);
     expect(text(r)).toContain("bimp_inventory_readTurnovers is not a read operation");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("guard errors name the write route for the mode (M2)", async () => {
+    const args = { tool: "bimp_salesInvoice_cancel", uuids: ["a"] };
+    const split = await handleToolCall(makeCtx(), "bimp_batch_read", args);
+    expect(text(split)).toBe("Error: bimp_salesInvoice_cancel is not a read operation. Use bimp_api_write for write operations.");
+    const legacy = await handleToolCall(makeCtx({ writeSplit: false }), "bimp_batch_read", args);
+    expect(text(legacy)).toBe("Error: bimp_salesInvoice_cancel is not a read operation. Use bimp_api for write operations.");
+    const ro = await handleToolCall(makeCtx({ readOnly: true }), "bimp_batch_read", args);
+    expect(text(ro)).toBe(`Error: bimp_salesInvoice_cancel is not a read operation. ${READ_ONLY_COPY}`);
+    for (const r of [split, legacy, ro]) expect(r.isError).toBe(true);
+
+    const bulk = await handleToolCall(makeCtx({ writeSplit: false }), "bimp_bulk_update", {
+      tool: "bimp_salesInvoice_cancel",
+      items: [{ uuid: "a" }],
+    });
+    expect(bulk.isError).toBe(true);
+    expect(text(bulk)).toBe(
+      "Error: bimp_salesInvoice_cancel is not allowed: bimp_bulk_update accepts only update/upsert operations. " +
+        "Use bimp_api for create, cancel, delete and other single operations."
+    );
     expect(request).not.toHaveBeenCalled();
   });
 

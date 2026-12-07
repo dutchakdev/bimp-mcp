@@ -1,6 +1,7 @@
 import type { BimpClient } from "./client.js";
 import type { Access, ToolDefinition } from "./tool-generator.js";
 import { getListItems } from "./list-shape.js";
+import { READ_ONLY_COPY, WriteRouteError } from "./errors.js";
 
 export interface UtilityTool {
   name: string;
@@ -372,7 +373,11 @@ function listItemsOf(toolName: string, response: unknown): Row[] {
 /** Read utilities run under readOnlyHint, so they must never reach a write op. */
 export function assertReadOp(toolName: string, toolDef: ToolDefinition): void {
   if (toolDef.metadata.access !== "read") {
-    throw new Error(`${toolName} is not a read operation. Use bimp_api_write for write operations.`);
+    throw new WriteRouteError(
+      (writeTool) =>
+        `${toolName} is not a read operation. ` +
+        (writeTool ? `Use ${writeTool} for write operations.` : READ_ONLY_COPY)
+    );
   }
 }
 
@@ -595,7 +600,7 @@ function createBatchReadTool(
       properties: {
         tool: {
           type: "string",
-          description: "Name of a read tool (e.g. bimp_nomenclature_read)",
+          description: "Name of a read tool (e.g. bimp_salesInvoice_read)",
         },
         uuids: {
           type: "array",
@@ -669,9 +674,10 @@ function createBulkUpdateTool(
         toolDef.metadata.access !== "write" ||
         !(action.startsWith("update") || action === "upsert")
       ) {
-        throw new Error(
-          `${toolName} is not allowed: bimp_bulk_update accepts only update/upsert operations. ` +
-            "Use bimp_api_write for create, cancel, delete and other single operations."
+        throw new WriteRouteError(
+          (writeTool) =>
+            `${toolName} is not allowed: bimp_bulk_update accepts only update/upsert operations. ` +
+            (writeTool ? `Use ${writeTool} for create, cancel, delete and other single operations.` : READ_ONLY_COPY)
         );
       }
 

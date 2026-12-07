@@ -1,3 +1,19 @@
+export const READ_ONLY_COPY = "Write operations are disabled: server runs with BIMP_MCP_READ_ONLY=true.";
+
+/**
+ * A utility refused an operation it does not take (a write handed to a read
+ * utility, a non-update op handed to bimp_bulk_update). `render` builds the
+ * message for the server mode: it gets the tool that accepts writes
+ * (bimp_api_write in split mode, bimp_api in legacy mode), or null when the
+ * server is read-only. `message` is the split-mode text.
+ */
+export class WriteRouteError extends Error {
+  constructor(readonly render: (writeTool: string | null) => string) {
+    super(render("bimp_api_write"));
+    this.name = "WriteRouteError";
+  }
+}
+
 export class BimpApiError extends Error {
   readonly status: number;
   readonly method: string;
