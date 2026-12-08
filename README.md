@@ -32,7 +32,48 @@
 - **Auto-authentication** — direct login or service auth broker, transparent token refresh on 401
 - **Optional JSONL telemetry (off by default)** — opt in by setting `BIMP_MCP_LOG_FILE` to record every API call (latency, bytes, status)
 
-## Quick Start
+## Install / update (macOS, Ubuntu)
+
+The simplest way to run a released version: no git checkout, no build step, no sudo. Requires Node.js 20+ and `curl`.
+
+```bash
+# install or update to the latest release
+curl -fsSL https://raw.githubusercontent.com/dutchakdev/bimp-mcp/main/scripts/update.sh | bash
+
+# pin a specific version (also works for rolling back)
+curl -fsSL https://raw.githubusercontent.com/dutchakdev/bimp-mcp/main/scripts/update.sh | bash -s -- v0.7.0
+```
+
+The script downloads the `.tgz` asset of the GitHub Release, installs it into `~/.local/share/bimp-mcp/versions/<version>`, checks that the server answers an MCP handshake, and only then moves the `current` link. A failed install never touches the active version; the 3 newest versions are kept.
+
+```mermaid
+flowchart LR
+  A[GitHub Release .tgz] --> B[versions/X.Y.Z.partial<br/>npm install]
+  B --> C{MCP handshake<br/>tools/list}
+  C -- ok --> D[versions/X.Y.Z]
+  D --> E[current → versions/X.Y.Z]
+  C -- fail --> F[exit 1, current unchanged]
+```
+
+Register the stable entry point once; later updates only move the link:
+
+```bash
+claude mcp add bimp -s user -t stdio \
+  -e BIMP_AUTH_PROVIDER=service -e BIMP_AUTH_URL=https://platform.hey.ua/bimp-auth -e BIMP_AUTH_KEY=<key> \
+  -- node ~/.local/share/bimp-mcp/current/node_modules/bimp-mcp/dist/index.js
+```
+
+After an update, reconnect the server in your client (Claude Code: `/mcp` → `bimp` → Reconnect). Roll back with `ln -sfn versions/<old> ~/.local/share/bimp-mcp/current`.
+
+| Env | Default | Meaning |
+|-----|---------|---------|
+| `BIMP_MCP_HOME` | `~/.local/share/bimp-mcp` | install root |
+| `BIMP_MCP_KEEP` | `3` | installed versions to keep |
+| `BIMP_MCP_TARBALL` | — | install a local `.tgz` instead of downloading |
+
+> The `bimp-mcp` package on npmjs.com is stale (0.4.0); use the script or the GitHub Release asset.
+
+## Quick Start (from source)
 
 ### Prerequisites
 

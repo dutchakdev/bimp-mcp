@@ -19,7 +19,12 @@ npm run test:all            # All vitest projects, now including live (calls the
 npm run test:watch          # Unit tests in watch mode
 npm run spec:sync           # Fetch live OpenAPI spec, print diff, overwrite bimp-api.json
 npm run spec:check          # Same diff, no write; exit 1 on drift, 2 if the docs cannot be fetched/parsed
+scripts/update.sh [vX.Y.Z]  # Install/update a GitHub Release into ~/.local/share/bimp-mcp (macOS/Ubuntu, Node 20+)
 ```
+
+## Releasing
+
+Bump `version` in `package.json`, commit `release: vX.Y.Z`, push `main`, then push an annotated tag `vX.Y.Z` (first line = title, body = release notes). `.github/workflows/release.yml` tests, publishes, and attaches `bimp-mcp-X.Y.Z.tgz` to the GitHub Release — the asset `scripts/update.sh` installs. npm publish is `continue-on-error` (npmjs `bimp-mcp` is stuck at 0.4.0 until `NPM_TOKEN` is fixed).
 
 ## Architecture
 
