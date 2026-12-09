@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, statSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,6 +8,7 @@ import {
   fingerprint,
   getTelemetry,
   initTelemetry,
+  loadSalt,
   noteResult,
   recordRequest,
   resolveTelemetrySink,
@@ -35,6 +36,7 @@ function req(over: Partial<RequestRecord> = {}): RequestRecord {
     bytes: 2048,
     attempts: 1,
     refreshed: false,
+    throttled: 0,
     ...over,
   };
 }
@@ -447,6 +449,28 @@ describe("wiring: client and tool calls", () => {
     expect(r.bytes as number).toBeGreaterThan(0);
   });
 
+  it("counts a 429 that a retry later turned into 200", async () => {
+    mockFetch.mockResolvedValueOnce(errResp(429)).mockResolvedValueOnce(okResp());
+    await newClient().request("POST", PATH, {}, { retry: true });
+    expect(requests()[0]).toMatchObject({ status: 200, attempts: 2, throttled: 1 });
+  });
+
+  it("keeps the refresh when the retried request then fails in transport", async () => {
+    mockFetch
+      .mockResolvedValueOnce(errResp(401, ""))
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, data: { accessToken: "at2", refreshToken: "rt2" } }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, data: { companyAccessToken: "cat2" } }),
+      })
+      .mockRejectedValueOnce(new TypeError("fetch failed"));
+    await expect(newClient().request("POST", PATH, {})).rejects.toThrow("fetch failed");
+    expect(requests()[0]).toMatchObject({ status: 0, error: "transport", refreshed: true });
+  });
+
   it("records a token refresh after a 401", async () => {
     mockFetch
       .mockResolvedValueOnce(errResp(401, ""))
@@ -542,5 +566,96 @@ describe("wiring: client and tool calls", () => {
     const rows = summarize(lines);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ path: "/a", calls: 2, totalBytes: 30, errors: 1 });
+  });
+});
+
+describe("review fixes", () => {
+  it("allowlisted values keep their text only in their expected format", () => {
+    expect(
+      shapeOf({
+        tool_name: "sk-live-0123456789abcdef0123456789abcdef secret",
+        tool: "bimp_x_readList",
+        entity: "salesInvoice",
+        mode: "abc",
+        dateFrom: "2026-01-01",
+        dateTo: "my password",
+        fields: ["uuid", "name", "Мінімальний_залишок", "sk-live-0123456789abcdef0123456789abcdef0123456789"],
+      })
+    ).toEqual({
+      tool_name: "<str>",
+      tool: "bimp_x_readList",
+      entity: "salesInvoice",
+      mode: "abc",
+      dateFrom: "2026-01-01",
+      dateTo: "<str>",
+      fields: ["uuid", "name", "Мінімальний_залишок", "<str>"],
+    });
+  });
+
+  it("tool events never keep an odd tool name or op as text", async () => {
+    const { lines, write } = capture();
+    const t = new Telemetry({ sink: { kind: "file", path: "/f" }, salt: "s", write });
+    await t.runTool("my secret token 123", { tool_name: "not an op name" }, async () => ok("x"));
+    expect(lines[0].event).toMatchObject({ tool: "<invalid>", op: "<invalid>" });
+  });
+
+  it("classifies the bulk tools' unknown-operation copy", () => {
+    expect(classifyToolError("Error: Tool not found: bimp_foo_readList")).toBe("unknown_tool");
+  });
+});
+
+describe("salt and sink hardening", () => {
+  let tmp: string | null = null;
+  afterEach(() => {
+    if (tmp) rmSync(tmp, { recursive: true, force: true });
+    tmp = null;
+  });
+
+  it("a salt published by a concurrent first start wins", () => {
+    tmp = mkdtempSync(join(tmpdir(), "bimp-tel-"));
+    const path = join(tmp, "bimp-mcp", "telemetry-salt");
+    const other = "b".repeat(64);
+    const salt = loadSalt(path, () => {
+      // Another process publishes its salt while this one is generating.
+      mkdirSync(join(tmp!, "bimp-mcp"), { recursive: true });
+      writeFileSync(path, `${other}\n`, { mode: 0o600 });
+      return "a".repeat(64);
+    });
+    expect(salt).toBe(other);
+    expect(readFileSync(path, "utf8").trim()).toBe(other);
+  });
+
+  it("tightens a readable salt to 600", () => {
+    tmp = mkdtempSync(join(tmpdir(), "bimp-tel-"));
+    const path = join(tmp, "telemetry-salt");
+    writeFileSync(path, `${"c".repeat(64)}\n`, { mode: 0o644 });
+    chmodSync(path, 0o644);
+    expect(loadSalt(path)).toBe("c".repeat(64));
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  it("keeps logging with a per-process salt when the state dir is not writable", () => {
+    tmp = mkdtempSync(join(tmpdir(), "bimp-tel-"));
+    const blocker = join(tmp, "state");
+    writeFileSync(blocker, "x"); // XDG_STATE_HOME is a file: no salt can be stored
+    const file = join(tmp, "log.jsonl");
+    const t = initTelemetry({ BIMP_MCP_LOG_FILE: file, XDG_STATE_HOME: blocker }, tmp);
+    expect(t).not.toBeNull();
+  });
+
+  it("tightens an existing BIMP_MCP_LOG_FILE to 600", () => {
+    tmp = mkdtempSync(join(tmpdir(), "bimp-tel-"));
+    const file = join(tmp, "old.jsonl");
+    writeFileSync(file, "", { mode: 0o644 });
+    chmodSync(file, 0o644);
+    initTelemetry({ BIMP_MCP_LOG_FILE: file, XDG_STATE_HOME: tmp }, tmp);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("refuses a BIMP_MCP_LOG_FILE that is not a regular file", () => {
+    tmp = mkdtempSync(join(tmpdir(), "bimp-tel-"));
+    const dir = join(tmp, "a-dir");
+    mkdirSync(dir);
+    expect(initTelemetry({ BIMP_MCP_LOG_FILE: dir, XDG_STATE_HOME: tmp }, tmp)).toBeNull();
   });
 });

@@ -6,9 +6,11 @@
  * several machines and prints a markdown report (or JSON with --json).
  * Without paths it reads this machine's telemetry directory.
  */
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { envFileFallback } from "./auth-config.js";
 import { buildReport, readEventFiles, renderReport } from "./telemetry-report.js";
-import { telemetryDir } from "./telemetry.js";
+import { expandHome, telemetryDir } from "./telemetry.js";
 
 const USAGE = "usage: bimp-mcp-telemetry [--json] [--top N] [file-or-dir ...]";
 
@@ -31,10 +33,7 @@ function main(argv: string[]): number {
       return 0;
     } else paths.push(a);
   }
-  if (paths.length === 0) {
-    paths.push(telemetryDir(process.env, homedir()));
-    if (process.env.BIMP_MCP_LOG_FILE?.trim()) paths.push(process.env.BIMP_MCP_LOG_FILE.trim());
-  }
+  if (paths.length === 0) paths.push(...defaultPaths());
 
   const { events, files, missing } = readEventFiles(paths);
   for (const m of missing) console.error(`bimp-mcp-telemetry: cannot read ${m}`);
@@ -45,6 +44,23 @@ function main(argv: string[]): number {
   const report = buildReport(events, { top, files });
   console.log(json ? JSON.stringify(report, null, 2) : renderReport(report));
   return 0;
+}
+
+/** Where the server on this machine writes, settings file included (like the server reads it). */
+function defaultPaths(): string[] {
+  const home = homedir();
+  const file = envFileFallback(process.env, home, (path) => {
+    try {
+      return readFileSync(path, "utf8");
+    } catch {
+      return null;
+    }
+  });
+  const env = { ...process.env, ...file.values };
+  const paths = [telemetryDir(env, home)];
+  const log = env.BIMP_MCP_LOG_FILE?.trim();
+  if (log) paths.push(expandHome(log, home));
+  return paths;
 }
 
 process.exitCode = main(process.argv.slice(2));

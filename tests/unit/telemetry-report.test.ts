@@ -40,6 +40,18 @@ const v1 = (over: Record<string, unknown> = {}) =>
   });
 
 describe("parseEvents", () => {
+  it("ignores foreign JSONL and v2 lines without a version or time", () => {
+    const events = parseEvents([
+      JSON.stringify({ path: "/health" }),
+      JSON.stringify({ ts: "2026-01-01T00:00:00Z", path: "/x", level: "info", msg: "hi" }),
+      JSON.stringify({ ev: "tool", ts: "2026-12-09T10:00:00Z", session: S1, tool: "bimp_api" }),
+      JSON.stringify({ v: 2, ev: "tool", session: S1, tool: "bimp_api", durationMs: 1, ok: true, outChars: 1, requests: 0 }),
+      v1(),
+    ]);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ path: "/org2/old/api-readList" });
+  });
+
   it("skips malformed lines and turns v1 lines into request events", () => {
     const events = parseEvents([
       "not json",
@@ -135,13 +147,13 @@ describe("buildReport", () => {
     const r = buildReport(
       parseEvents([
         request(S1, "2026-12-09T10:00:00Z", { latencyMs: 100, authMs: 10 }),
-        request(S1, "2026-12-09T10:00:01Z", { latencyMs: 300, authMs: 30, attempts: 3, status: 429 }),
+        request(S1, "2026-12-09T10:00:01Z", { latencyMs: 300, authMs: 30, attempts: 3, status: 429, throttled: 3 }),
         request(S1, "2026-12-09T10:00:02Z", { status: 0, error: "transport", bytes: 0 }),
         v1(),
       ])
     );
     const inv = r.endpoints.find((e) => e.path === "/org2/salesInvoice/api-readList")!;
-    expect(inv).toMatchObject({ method: "POST", calls: 3, retries: 2, http429: 1, errors: 2, mb: 2 });
+    expect(inv).toMatchObject({ method: "POST", calls: 3, retries: 2, http429: 3, errors: 2, mb: 2 });
     expect(inv.p95Ms).toBe(300);
     expect(inv.p50AuthMs).toBe(10);
     expect(r.endpoints.find((e) => e.path === "/org2/old/api-readList")).toMatchObject({ calls: 1 });
@@ -196,6 +208,34 @@ describe("readEventFiles and the CLI", () => {
     expect(files).toBe(1);
     expect(missing).toEqual([join(dir, "absent.jsonl")]);
     expect(events.map((e) => e.ev)).toEqual(["session", "tool"]);
+  });
+
+  it("without paths reads the directory configured in bimp.env", () => {
+    dir = mkdtempSync(join(tmpdir(), "bimp-report-"));
+    const telDir = join(dir, "custom-tel");
+    mkdirSync(telDir);
+    writeFileSync(join(telDir, "m1-2026-12-09.jsonl"), `${session(S1, "2026-12-09T10:00:00Z")}\n${tool(S1, "2026-12-09T10:01:00Z")}\n`);
+    mkdirSync(join(dir, "config", "bimp-mcp"), { recursive: true });
+    writeFileSync(join(dir, "config", "bimp-mcp", "bimp.env"), "BIMP_MCP_TELEMETRY_DIR=~/custom-tel\n");
+    const root = resolve(__dirname, "../..");
+    const env: Record<string, string | undefined> = { ...process.env, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"), XDG_STATE_HOME: join(dir, "state") };
+    for (const k of ["BIMP_MCP_TELEMETRY_DIR", "BIMP_MCP_LOG_FILE", "BIMP_MCP_ENV_FILE", "BIMP_AUTH_KEY", "BIMP_EMAIL"]) delete env[k];
+    const out = execFileSync(process.execPath, ["--import", "tsx", "src/telemetry-report-cli.ts", "--json"], {
+      cwd: root,
+      encoding: "utf8",
+      env,
+    });
+    expect(JSON.parse(out).overview.toolCalls).toBe(1);
+  });
+
+  it("reads a file with more lines than a spread call allows", () => {
+    dir = mkdtempSync(join(tmpdir(), "bimp-report-"));
+    const line = JSON.stringify({ ts: "2026-12-09T10:00:00Z", method: "POST", path: "/x", status: 200, latencyMs: 1, bytes: 1 });
+    writeFileSync(join(dir, "big.jsonl"), `${Array.from({ length: 150_000 }, () => line).join("\n")}\n`);
+    const { events, files, missing } = readEventFiles([dir]);
+    expect(missing).toEqual([]);
+    expect(files).toBe(1);
+    expect(events).toHaveLength(150_000);
   });
 
   it("prints the markdown report for a directory", () => {

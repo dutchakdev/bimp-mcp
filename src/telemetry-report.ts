@@ -41,6 +41,8 @@ export interface RequestEvent {
   authMs?: number;
   bytes: number;
   attempts?: number;
+  /** 429s across attempts (v2 from 0.7.2); absent in older lines. */
+  throttled?: number;
 }
 
 export type TelemetryEvent = SessionEvent | ToolEvent | RequestEvent;
@@ -103,10 +105,19 @@ export function parseEvents(lines: string[]): TelemetryEvent[] {
       continue;
     }
     if (!isObj(e)) continue;
-    const ts = str(e.ts) ?? "";
-    if (e.ev === undefined) {
-      // v1 line (before 0.7.2): one BIMP request, no session.
-      if (typeof e.path !== "string") continue;
+    const ts = str(e.ts);
+    if (!ts || Number.isNaN(Date.parse(ts))) continue;
+    if (e.ev === undefined && e.v === undefined) {
+      // v1 line (before 0.7.2): one BIMP request, no session. Other tools'
+      // JSONL lacks these typed fields and is skipped.
+      if (
+        typeof e.path !== "string" ||
+        typeof e.method !== "string" ||
+        typeof e.status !== "number" ||
+        typeof e.latencyMs !== "number"
+      ) {
+        continue;
+      }
       out.push({
         ev: "request",
         ts,
@@ -119,6 +130,7 @@ export function parseEvents(lines: string[]): TelemetryEvent[] {
       });
       continue;
     }
+    if (e.v !== 2) continue;
     const session = str(e.session);
     if (e.ev === "session" && session) {
       out.push({
@@ -129,7 +141,7 @@ export function parseEvents(lines: string[]): TelemetryEvent[] {
         client: isObj(e.client) ? { name: str(e.client.name), version: str(e.client.version) } : null,
         host: str(e.host),
       });
-    } else if (e.ev === "tool" && session && typeof e.tool === "string") {
+    } else if (e.ev === "tool" && session && typeof e.tool === "string" && typeof e.ok === "boolean") {
       out.push({
         ev: "tool",
         ts,
@@ -144,7 +156,7 @@ export function parseEvents(lines: string[]): TelemetryEvent[] {
         truncated: e.truncated,
         requests: num(e.requests),
       });
-    } else if (e.ev === "request" && typeof e.path === "string") {
+    } else if (e.ev === "request" && typeof e.path === "string" && typeof e.status === "number") {
       out.push({
         ev: "request",
         ts,
@@ -156,6 +168,7 @@ export function parseEvents(lines: string[]): TelemetryEvent[] {
         authMs: num(e.authMs),
         bytes: num(e.bytes),
         attempts: typeof e.attempts === "number" ? e.attempts : 1,
+        throttled: typeof e.throttled === "number" ? e.throttled : undefined,
       });
     }
   }
@@ -176,7 +189,8 @@ export function readEventFiles(paths: string[]): {
   let files = 0;
   const readOne = (file: string) => {
     try {
-      events.push(...parseEvents(readFileSync(file, "utf8").split("\n")));
+      // One by one: a spread of a large day's events exceeds the argument limit.
+      for (const e of parseEvents(readFileSync(file, "utf8").split("\n"))) events.push(e);
       files += 1;
     } catch {
       missing.push(file);
@@ -343,7 +357,7 @@ export function buildReport(
           50
         ),
         retries: list.reduce((a, r) => a + Math.max(0, (r.attempts ?? 1) - 1), 0),
-        http429: list.filter((r) => r.status === 429).length,
+        http429: list.reduce((a, r) => a + (r.throttled ?? (r.status === 429 ? 1 : 0)), 0),
         errors: list.filter((r) => r.status === 0 || r.status >= 400).length,
         mb: Math.round(list.reduce((a, r) => a + r.bytes, 0) / 10_000) / 100,
       };

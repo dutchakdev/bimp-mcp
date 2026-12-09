@@ -14,7 +14,17 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  chmodSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -40,6 +50,8 @@ export interface RequestRecord {
   bytes: number;
   attempts: number;
   refreshed: boolean;
+  /** 429 responses seen across the attempts, including ones a retry recovered from. */
+  throttled: number;
   error?: "transport";
 }
 
@@ -56,18 +68,28 @@ type Env = Record<string, string | undefined>;
 type ToolResult = { content: Array<{ type: string; text?: string }>; isError?: boolean };
 
 const ON = new Set(["on", "1", "true", "yes"]);
-const ALLOWLIST = new Set([
-  "tool_name",
-  "tool",
-  "entity",
-  "mode",
-  "groupBy",
-  "fields",
-  "dateFrom",
-  "dateTo",
-  "period",
-  "currency",
-]);
+/** Operation names: `bimp_salesInvoice_readList`. */
+const OP_RE = /^bimp_[A-Za-z0-9_]{1,96}$/;
+const WORD_RE = /^[A-Za-z][A-Za-z_-]{0,31}$/;
+const DATE_RE = /^\d{4}-\d{2}(-\d{2})?([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
+/**
+ * Keys whose string values are kept as text, each only in its expected format;
+ * anything else under them is masked like any other string.
+ */
+const ALLOWLIST: Record<string, RegExp> = {
+  tool_name: OP_RE,
+  tool: OP_RE,
+  entity: /^[a-z][A-Za-z_-]{0,47}$/,
+  mode: WORD_RE,
+  groupBy: WORD_RE,
+  fields: /^[\p{L}\p{N}_.]{1,48}$/u,
+  dateFrom: DATE_RE,
+  dateTo: DATE_RE,
+  period: /^(?:[A-Za-z][A-Za-z_-]{0,31}|\d{4}(?:-\d{2}){0,2})$/,
+  currency: /^[A-Za-z]{3}$/,
+};
+/** MCP tool names as the client sent them. */
+const TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,96}$/;
 const ARRAY_KEEP = 3;
 /** Allowlisted string lists (e.g. `fields`) stay readable up to this length. */
 const ALLOWLIST_ARRAY_KEEP = 20;
@@ -76,7 +98,7 @@ const MAX_DEPTH = 8;
 const SENSITIVE_KEY = /secret|password|token|authorization|authkey|extraheaders/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function expandHome(p: string, home: string): string {
+export function expandHome(p: string, home: string): string {
   return p.startsWith("~/") ? join(home, p.slice(2)) : p;
 }
 
@@ -105,8 +127,9 @@ function maskString(s: string): string {
 export function shapeOf(value: unknown, key?: string, depth = 0): unknown {
   if (value === null || value === undefined) return null;
   if (key !== undefined && SENSITIVE_KEY.test(key)) return "<secret>";
-  const allowed = key !== undefined && ALLOWLIST.has(key);
-  if (typeof value === "string") return allowed ? value : maskString(value);
+  const format = key !== undefined && Object.hasOwn(ALLOWLIST, key) ? ALLOWLIST[key] : undefined;
+  const allowed = format !== undefined;
+  if (typeof value === "string") return format?.test(value) ? value : maskString(value);
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (depth >= MAX_DEPTH) return "<deep>";
   if (Array.isArray(value)) {
@@ -147,7 +170,7 @@ export function fingerprint(value: unknown, salt: string): string {
 
 export function classifyToolError(text: string): ErrorKind {
   const t = text.replace(/^Error: /, "");
-  if (/^Unknown (tool|entity):/.test(t)) return "unknown_tool";
+  if (/^(Unknown (tool|entity):|Tool not found:)/.test(t)) return "unknown_tool";
   if (t.includes("BIMP_MCP_READ_ONLY=true")) return "read_only";
   if (/ is (a write|a read|not a read) operation\b| is not allowed: bimp_bulk_update/.test(t)) {
     return "write_route";
@@ -257,14 +280,14 @@ export class Telemetry {
       let fp: string | undefined;
       try {
         const named = args.tool_name ?? args.tool;
-        op = typeof named === "string" ? named : undefined;
+        if (typeof named === "string") op = OP_RE.test(named) ? named : "<invalid>";
         shape = shapeOf(args);
         fp = fingerprint(args, this.salt);
       } catch {
         // odd arguments (cycles, BigInt) must not cost the call
       }
       this.emit("tool", {
-        tool,
+        tool: TOOL_NAME_RE.test(tool) ? tool : "<invalid>",
         op,
         args: shape,
         fp,
@@ -332,6 +355,7 @@ export class Telemetry {
       bytes: r.bytes,
       attempts: r.attempts,
       refreshed: r.refreshed,
+      throttled: r.throttled,
       error: r.error,
     });
   }
@@ -362,18 +386,52 @@ export function noteResult(n: {
   if (n.items !== undefined) state.items = n.items;
 }
 
-function loadSalt(path: string): string {
+const SALT_RE = /^[0-9a-f]{64}$/;
+
+function readSalt(path: string): string | null {
   try {
-    const existing = readFileSync(path, "utf8").trim();
-    if (/^[0-9a-f]{64}$/.test(existing)) return existing;
+    const v = readFileSync(path, "utf8").trim();
+    return SALT_RE.test(v) ? v : null;
   } catch {
-    // first run: create it below
+    return null;
   }
-  const salt = randomBytes(32).toString("hex");
+}
+
+/**
+ * The machine's fingerprint salt. A new one is published atomically (link of a
+ * fully written 600 file), so when two servers start together the loser reads
+ * the winner's salt instead of overwriting it. Throws when it cannot be stored.
+ */
+export function loadSalt(path: string, generate: () => string = () => randomBytes(32).toString("hex")): string {
+  const existing = readSalt(path);
+  if (existing) {
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      // not ours to change; still usable
+    }
+    return existing;
+  }
+  const salt = generate();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${salt}\n`, { mode: 0o600 });
-  chmodSync(path, 0o600);
-  return salt;
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(tmp, `${salt}\n`, { mode: 0o600 });
+  try {
+    linkSync(tmp, path);
+    return salt;
+  } catch (err) {
+    const winner = readSalt(path);
+    if (winner) return winner;
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    renameSync(tmp, path); // a corrupt salt file: replace it
+    return salt;
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // already linked away or renamed
+    }
+  }
 }
 
 /**
@@ -386,14 +444,37 @@ export function initTelemetry(env: Env, home: string): Telemetry | null {
   const sink = resolveTelemetrySink(env, home);
   if (!sink) return null;
   try {
-    const dir = sink.kind === "daily" ? sink.dir : dirname(sink.path);
     // mode applies only to directories created here; an existing one keeps its own.
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const salt = loadSalt(join(stateDir(env, home), "telemetry-salt"));
-    const t = new Telemetry({ sink, salt });
-    setTelemetry(t);
-    return t;
+    if (sink.kind === "daily") {
+      mkdirSync(sink.dir, { recursive: true, mode: 0o700 });
+    } else {
+      mkdirSync(dirname(sink.path), { recursive: true, mode: 0o700 });
+      let isFile: boolean | null = null;
+      try {
+        isFile = statSync(sink.path).isFile();
+      } catch {
+        // created on the first write, with mode 600
+      }
+      if (isFile === false) return null; // a directory, FIFO or device would block or fail
+      if (isFile) {
+        try {
+          chmodSync(sink.path, 0o600); // logs from before 0.7.2 were created 644
+        } catch {
+          // not ours to change
+        }
+      }
+    }
   } catch {
     return null;
   }
+  let salt: string;
+  try {
+    salt = loadSalt(join(stateDir(env, home), "telemetry-salt"));
+  } catch {
+    // No place to keep a salt: fingerprints stay consistent within this process only.
+    salt = randomBytes(32).toString("hex");
+  }
+  const t = new Telemetry({ sink, salt });
+  setTelemetry(t);
+  return t;
 }

@@ -139,8 +139,9 @@ export class BimpClient {
   ): Promise<unknown> {
     const start = performance.now();
     const maxAttempts = options?.retry ? MAX_ATTEMPTS : 1;
-    let authMs = 0;
-    let refreshed = false;
+    // Updated as each step happens, so a failure after a refresh still reports it.
+    const stats = { authMs: 0, refreshed: false };
+    let throttled = 0;
     const record = (status: number, bytes: () => number, attempts: number, error?: "transport") => {
       if (!getTelemetry()) return;
       recordRequest({
@@ -149,25 +150,25 @@ export class BimpClient {
         params,
         status,
         latencyMs: Math.round(performance.now() - start),
-        authMs: Math.round(authMs),
+        authMs: Math.round(stats.authMs),
         bytes: bytes(),
         attempts,
-        refreshed,
+        refreshed: stats.refreshed,
+        throttled,
         error,
       });
     };
 
     const authStart = performance.now();
     let token = await this.authProvider.getCompanyAccessToken();
-    authMs += performance.now() - authStart;
+    stats.authMs += performance.now() - authStart;
 
     for (let attempt = 1; ; attempt++) {
       let result: RequestResult;
       try {
-        const sent = await this.sendWithTokenRefresh(method, path, params, token, options?.timeout);
-        ({ result, token } = sent);
-        authMs += sent.authMs;
-        refreshed ||= sent.refreshed;
+        ({ result, token } = await this.sendWithTokenRefresh(
+          method, path, params, token, stats, options?.timeout
+        ));
       } catch (err) {
         if (err instanceof TransportError) {
           if (attempt < maxAttempts) {
@@ -180,6 +181,7 @@ export class BimpClient {
         throw err;
       }
 
+      if (result.status === 429) throttled += 1;
       if (attempt < maxAttempts && RETRYABLE_STATUSES.has(result.status)) {
         await sleep(this.backoffMs(attempt, result.retryAfter));
         continue;
@@ -207,18 +209,23 @@ export class BimpClient {
     path: string,
     params: Record<string, unknown>,
     token: CompanyAccessToken,
+    stats: { authMs: number; refreshed: boolean },
     timeout?: number
-  ): Promise<{ result: RequestResult; token: CompanyAccessToken; refreshed: boolean; authMs: number }> {
+  ): Promise<{ result: RequestResult; token: CompanyAccessToken }> {
     const result = await this.executeRequest(method, path, params, token, timeout);
     if (!this.authProvider.isRejectedTokenStatus(result.status)) {
-      return { result, token, refreshed: false, authMs: 0 };
+      return { result, token };
     }
+    stats.refreshed = true;
     const authStart = performance.now();
-    await this.authProvider.handleRejectedToken(token, { path });
-    const newToken = await this.authProvider.getCompanyAccessToken();
-    const authMs = performance.now() - authStart;
-    const retried = await this.executeRequest(method, path, params, newToken, timeout);
-    return { result: retried, token: newToken, refreshed: true, authMs };
+    try {
+      await this.authProvider.handleRejectedToken(token, { path });
+      token = await this.authProvider.getCompanyAccessToken();
+    } finally {
+      stats.authMs += performance.now() - authStart;
+    }
+    const retried = await this.executeRequest(method, path, params, token, timeout);
+    return { result: retried, token };
   }
 
   async switchCompany(codeOrUuid: string): Promise<void> {

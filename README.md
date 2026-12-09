@@ -355,9 +355,11 @@ Restart the clients; the server logs `bimp-mcp: telemetry on (<dir>)` to stderr.
 | `BIMP_MCP_TELEMETRY_DIR` | `~/.local/state/bimp-mcp/telemetry` (`$XDG_STATE_HOME` respected) | directory for daily files `<host>-<YYYY-MM-DD>.jsonl` (UTC date) |
 | `BIMP_MCP_LOG_FILE` | — | write every event to this one file instead (wins over the directory; works without `BIMP_MCP_TELEMETRY`, as before 0.7.2) |
 
-The directory is created with mode `700` and files with `600`. If it cannot be
-created the server logs a warning and runs without telemetry; a failed write never
-affects a tool call.
+The directory is created with mode `700` and files with `600`; an existing
+`BIMP_MCP_LOG_FILE` (created `644` by older versions) is tightened to `600` at start,
+and one that is not a regular file (a directory, FIFO or device) is refused. If the
+directory cannot be created the server logs a warning and runs without telemetry; a
+failed write never affects a tool call.
 
 ### Events
 
@@ -367,7 +369,7 @@ Every line has `v: 2`, `ev`, `ts` (ISO, UTC) and `session` (one uuid per server 
 |------|------|--------|
 | `session` | once, after the client's `initialize` | `server` (bimp-mcp version), `client` `{name, version}`, `auth` (`direct`/`service`), `writeSplit`, `readOnly`, `tools`, `node`, `platform`, `host` |
 | `tool` | each MCP tool call | `tool`, `op` (the operation named by `tool_name`/`tool`), `args` (shape), `fp` (fingerprint), `durationMs`, `ok`, `error` (kind), `outChars`, `truncated`, `items`, `requests`, `retries`, `refreshes`, `bimpMs`, `authMs`, `bimpBytes`, `call` |
-| `request` | each BIMP HTTP request | `call` (the tool call it belongs to, or `null`), `method`, `path`, `params` (shape), `status` (`0` on a network failure), `latencyMs`, `authMs`, `bytes`, `attempts`, `refreshed`, `error` |
+| `request` | each BIMP HTTP request | `call` (the tool call it belongs to, or `null`), `method`, `path`, `params` (shape), `status` (final; `0` on a network failure), `latencyMs`, `authMs`, `bytes`, `attempts`, `refreshed`, `throttled` (429s seen, including ones a retry recovered from), `error` |
 
 Error kinds: `unknown_tool`, `write_route`, `read_only`, `bimp_4xx`, `bimp_5xx`, `auth`,
 `transport`, `other`.
@@ -376,12 +378,15 @@ Error kinds: `unknown_tool`, `write_route`, `read_only`, `bimp_4xx`, `bimp_5xx`,
 shape. Numbers, booleans and `null` are kept; strings become `"<str>"` or `"<uuid>"`;
 values under secret-like keys (`secret`, `password`, `token`, `authorization`,
 `authkey`, `extraHeaders`) become `"<secret>"`; arrays longer than 3 become
-`{ "$len": N, "$of": <shape of the first item> }`. Only these keys keep their text:
-`tool_name, tool, entity, mode, groupBy, fields, dateFrom, dateTo, period, currency`.
-`fp` is an HMAC-SHA256 of the full arguments with a per-machine salt
-(`~/.local/state/bimp-mcp/telemetry-salt`, mode `600`): equal calls on one machine get
-the same `fp`, but it cannot be reversed or matched across machines. Tool output is
-never logged, only its length.
+`{ "$len": N, "$of": <shape of the first item> }`. Only these keys keep their text,
+and only when the value has the expected format (an operation name, a date, a short
+word, a field name; anything else is masked): `tool_name, tool, entity, mode, groupBy,
+fields, dateFrom, dateTo, period, currency`. A tool name or operation that does not
+look like one is logged as `"<invalid>"`. `fp` is an HMAC-SHA256 of the full
+arguments with a per-machine salt (`~/.local/state/bimp-mcp/telemetry-salt`, mode
+`600`; if it cannot be stored, a per-process salt is used): equal calls on one machine
+get the same `fp`, but it cannot be reversed or matched across machines. Tool output
+is never logged, only its length.
 
 ```mermaid
 flowchart LR
@@ -405,7 +410,13 @@ bimp-mcp-telemetry --json --top 30 ~/telemetry/*
 npm run telemetry:report -- <paths>      # from a source checkout
 ```
 
-Arguments are files or directories (`*.jsonl` one level deep). The markdown report
+With the `scripts/update.sh` install the command is not on `PATH`; run it as
+`~/.local/share/bimp-mcp/current/node_modules/.bin/bimp-mcp-telemetry` (or alias it).
+
+Arguments are files or directories (`*.jsonl` one level deep). Without arguments it
+reads where this machine's server writes, honouring `BIMP_MCP_TELEMETRY_DIR` and
+`BIMP_MCP_LOG_FILE` from the environment or `bimp.env`. Lines that are not bimp-mcp
+events are skipped. The markdown report
 has: overview (period, machines, clients, server versions, sessions), tools by context
 cost (≈tokens = characters / 4, an estimate; p50/p95 ms; truncated %; error %;
 requests per call), errors by kind, repeated identical calls (same session, tool and
@@ -413,10 +424,11 @@ requests per call), errors by kind, repeated identical calls (same session, tool
 chains (which tool follows which) and unknown tool names. Files written before 0.7.2
 (`BIMP_MCP_LOG_FILE` request lines) are still read as endpoint data.
 
-**Collecting from several machines.** File names carry the host, so directories can
-be copied into one place without collisions, e.g.
-`rsync -a m4:.local/state/bimp-mcp/telemetry/ ~/telemetry/m4/`, then run the report
-on `~/telemetry`'s subdirectories together.
+**Collecting from several machines.** Copy each machine's directory into its own
+subdirectory (file names carry only the short host name, so two hosts called
+`worker.a` and `worker.b` would collide in one folder), e.g.
+`rsync -a m4:.local/state/bimp-mcp/telemetry/ ~/telemetry/m4/`, then run
+`bimp-mcp-telemetry ~/telemetry/*`.
 
 ## Analytics: ABC & seasonality
 
