@@ -3,7 +3,7 @@
  * spends context, which calls fail and why, which calls repeat, and how the
  * BIMP endpoints behave. Pure apart from `readEventFiles`.
  */
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 export interface SessionEvent {
@@ -187,8 +187,13 @@ export function readEventFiles(paths: string[]): {
   const events: TelemetryEvent[] = [];
   const missing: string[] = [];
   let files = 0;
+  const seen = new Set<string>();
   const readOne = (file: string) => {
     try {
+      // A LOG_FILE inside the telemetry directory is named twice; read it once.
+      const real = realpathSync(file);
+      if (seen.has(real)) return;
+      seen.add(real);
       // One by one: a spread of a large day's events exceeds the argument limit.
       for (const e of parseEvents(readFileSync(file, "utf8").split("\n"))) events.push(e);
       files += 1;

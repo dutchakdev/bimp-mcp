@@ -228,6 +228,15 @@ describe("readEventFiles and the CLI", () => {
     expect(JSON.parse(out).overview.toolCalls).toBe(1);
   });
 
+  it("reads a file named twice (directory and LOG_FILE inside it) once", () => {
+    dir = mkdtempSync(join(tmpdir(), "bimp-report-"));
+    const file = join(dir, "all.jsonl");
+    writeFileSync(file, `${tool(S1, "2026-12-09T10:01:00Z")}\n`);
+    const { events, files } = readEventFiles([dir, file, join(dir, ".", "all.jsonl")]);
+    expect(files).toBe(1);
+    expect(events).toHaveLength(1);
+  });
+
   it("reads a file with more lines than a spread call allows", () => {
     dir = mkdtempSync(join(tmpdir(), "bimp-report-"));
     const line = JSON.stringify({ ts: "2026-12-09T10:00:00Z", method: "POST", path: "/x", status: 200, latencyMs: 1, bytes: 1 });

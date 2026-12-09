@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -107,7 +107,7 @@ describe("shapeOf", () => {
         tool_name: "bimp_salesInvoice_readList",
         entity: "salesInvoice",
         mode: "abc",
-        fields: ["uuid", "name", "article", "price"],
+        fields: ["uuid", "name", "article"],
         dateFrom: "2026-01-01",
         params: { tool: "bimp_x", comment: "secret" },
       })
@@ -115,7 +115,7 @@ describe("shapeOf", () => {
       tool_name: "bimp_salesInvoice_readList",
       entity: "salesInvoice",
       mode: "abc",
-      fields: ["uuid", "name", "article", "price"],
+      fields: ["uuid", "name", "article"],
       dateFrom: "2026-01-01",
       params: { tool: "bimp_x", comment: "<str>" },
     });
@@ -579,7 +579,7 @@ describe("review fixes", () => {
         mode: "abc",
         dateFrom: "2026-01-01",
         dateTo: "my password",
-        fields: ["uuid", "name", "Мінімальний_залишок", "sk-live-0123456789abcdef0123456789abcdef0123456789"],
+        fields: ["Мінімальний_залишок", "sk-live-0123456789abcdef0123456789abcdef0123456789"],
       })
     ).toEqual({
       tool_name: "<str>",
@@ -588,7 +588,7 @@ describe("review fixes", () => {
       mode: "abc",
       dateFrom: "2026-01-01",
       dateTo: "<str>",
-      fields: ["uuid", "name", "Мінімальний_залишок", "<str>"],
+      fields: ["Мінімальний_залишок", "<str>"],
     });
   });
 
@@ -657,5 +657,38 @@ describe("salt and sink hardening", () => {
     const dir = join(tmp, "a-dir");
     mkdirSync(dir);
     expect(initTelemetry({ BIMP_MCP_LOG_FILE: dir, XDG_STATE_HOME: tmp }, tmp)).toBeNull();
+  });
+});
+
+describe("re-check fixes", () => {
+  let tmp: string | null = null;
+  afterEach(() => {
+    if (tmp) rmSync(tmp, { recursive: true, force: true });
+    tmp = null;
+  });
+
+  it("allowlisted arrays collapse after 3 like any other", () => {
+    expect(shapeOf({ fields: ["uuid", "name", "article", "price"] })).toEqual({
+      fields: { $len: 4, $of: "uuid" },
+    });
+    expect(shapeOf({ fields: ["uuid", "name"] })).toEqual({ fields: ["uuid", "name"] });
+  });
+
+  it("does not change the mode of a file behind a symlinked BIMP_MCP_LOG_FILE or salt", () => {
+    tmp = mkdtempSync(join(tmpdir(), "bimp-tel-"));
+    const shared = join(tmp, "shared.jsonl");
+    writeFileSync(shared, "");
+    chmodSync(shared, 0o644);
+    const link = join(tmp, "log.jsonl");
+    symlinkSync(shared, link);
+    const state = join(tmp, "state");
+    mkdirSync(join(state, "bimp-mcp"), { recursive: true });
+    const sharedSalt = join(tmp, "shared-salt");
+    writeFileSync(sharedSalt, `${"d".repeat(64)}\n`);
+    chmodSync(sharedSalt, 0o644);
+    symlinkSync(sharedSalt, join(state, "bimp-mcp", "telemetry-salt"));
+    expect(initTelemetry({ BIMP_MCP_LOG_FILE: link, XDG_STATE_HOME: state }, tmp)).not.toBeNull();
+    expect(statSync(shared).mode & 0o777).toBe(0o644);
+    expect(statSync(sharedSalt).mode & 0o777).toBe(0o644);
   });
 });

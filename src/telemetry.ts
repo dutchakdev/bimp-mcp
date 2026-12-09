@@ -18,6 +18,7 @@ import {
   appendFileSync,
   chmodSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -91,8 +92,6 @@ const ALLOWLIST: Record<string, RegExp> = {
 /** MCP tool names as the client sent them. */
 const TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,96}$/;
 const ARRAY_KEEP = 3;
-/** Allowlisted string lists (e.g. `fields`) stay readable up to this length. */
-const ALLOWLIST_ARRAY_KEEP = 20;
 const MAX_DEPTH = 8;
 /** Keys whose values are hidden entirely, even numbers or objects. */
 const SENSITIVE_KEY = /secret|password|token|authorization|authkey|extraheaders/i;
@@ -128,14 +127,11 @@ export function shapeOf(value: unknown, key?: string, depth = 0): unknown {
   if (value === null || value === undefined) return null;
   if (key !== undefined && SENSITIVE_KEY.test(key)) return "<secret>";
   const format = key !== undefined && Object.hasOwn(ALLOWLIST, key) ? ALLOWLIST[key] : undefined;
-  const allowed = format !== undefined;
   if (typeof value === "string") return format?.test(value) ? value : maskString(value);
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (depth >= MAX_DEPTH) return "<deep>";
   if (Array.isArray(value)) {
-    const keep =
-      allowed && value.every((v) => typeof v === "string") ? ALLOWLIST_ARRAY_KEEP : ARRAY_KEEP;
-    if (value.length > keep) return { $len: value.length, $of: shapeOf(value[0], key, depth + 1) };
+    if (value.length > ARRAY_KEEP) return { $len: value.length, $of: shapeOf(value[0], key, depth + 1) };
     return value.map((v) => shapeOf(v, key, depth + 1));
   }
   if (typeof value === "object") {
@@ -388,6 +384,15 @@ export function noteResult(n: {
 
 const SALT_RE = /^[0-9a-f]{64}$/;
 
+/** chmod 600 a regular file we point at directly; a symlink's target is left alone. */
+function tighten(path: string): void {
+  try {
+    if (lstatSync(path).isFile()) chmodSync(path, 0o600);
+  } catch {
+    // not ours to change; still usable
+  }
+}
+
 function readSalt(path: string): string | null {
   try {
     const v = readFileSync(path, "utf8").trim();
@@ -405,11 +410,7 @@ function readSalt(path: string): string | null {
 export function loadSalt(path: string, generate: () => string = () => randomBytes(32).toString("hex")): string {
   const existing = readSalt(path);
   if (existing) {
-    try {
-      chmodSync(path, 0o600);
-    } catch {
-      // not ours to change; still usable
-    }
+    tighten(path);
     return existing;
   }
   const salt = generate();
@@ -456,13 +457,7 @@ export function initTelemetry(env: Env, home: string): Telemetry | null {
         // created on the first write, with mode 600
       }
       if (isFile === false) return null; // a directory, FIFO or device would block or fail
-      if (isFile) {
-        try {
-          chmodSync(sink.path, 0o600); // logs from before 0.7.2 were created 644
-        } catch {
-          // not ours to change
-        }
-      }
+      if (isFile) tighten(sink.path); // logs from before 0.7.2 were created 644
     }
   } catch {
     return null;
