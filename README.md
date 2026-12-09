@@ -30,7 +30,7 @@
 - **Utility tools** for bulk operations & analytics: `bimp_fetch_all` (with `fields`/`light` projection), `bimp_batch_read`, `bimp_bulk_update`, `bimp_nomenclature_findByArticle`, `bimp_sales_aggregate`, `bimp_inventory_turnovers`, `bimp_priceList_syncPrices`
 - **6 MCP prompts** with ERP domain context, workflow guides, and data analysis patterns
 - **Auto-authentication** — direct login or service auth broker, transparent token refresh on 401
-- **Optional JSONL telemetry (off by default)** — opt in by setting `BIMP_MCP_LOG_FILE` to record every API call (latency, bytes, status)
+- **Optional local telemetry (off by default)** — `BIMP_MCP_TELEMETRY=on` records tool calls, BIMP requests and sessions as JSONL (shapes, never values); `bimp-mcp-telemetry` turns files from several machines into an optimization report
 
 ## Install / update (macOS, Ubuntu)
 
@@ -88,7 +88,7 @@ Two modes:
 | `BIMP_BASE_URL` | both | default `https://app.bimpsoft.com` |
 | `BIMP_MCP_ENV_FILE` | both | settings file to read (see below) |
 
-**Settings file.** Some MCP clients start servers without the `env` block from their config. The server therefore also reads `~/.config/bimp-mcp/bimp.env` (`$XDG_CONFIG_HOME/bimp-mcp/bimp.env`) when the client passed no auth variables, or the file named by `BIMP_MCP_ENV_FILE` (always read; `~/` is expanded). Format is `KEY=value` per line (`export` and `# comments` allowed; quote a value that contains ` #`). Variables the client did pass always win; an empty value counts as not passed, so a config template with `BIMP_EMAIL=""` still picks up the file.
+**Settings file.** Some MCP clients start servers without the `env` block from their config. The server therefore also reads `~/.config/bimp-mcp/bimp.env` (`$XDG_CONFIG_HOME/bimp-mcp/bimp.env`): all of it when the client passed no auth variables, and only its `BIMP_MCP_*` options (telemetry, read-only, write split) when the client did pass auth — so one line in this file switches an option on for every client on the machine. `BIMP_MCP_ENV_FILE` names another file, which is always read in full (`~/` is expanded). Format is `KEY=value` per line (`export` and `# comments` allowed; quote a value that contains ` #`). Variables the client did pass always win; an empty value counts as not passed, so a config template with `BIMP_EMAIL=""` still picks up the file.
 
 ```bash
 mkdir -p ~/.config/bimp-mcp && chmod 700 ~/.config/bimp-mcp
@@ -106,7 +106,8 @@ flowchart LR
   A[client env] --> B{auth vars passed<br/>or BIMP_MCP_ENV_FILE?}
   B -- none passed --> C[read ~/.config/bimp-mcp/bimp.env]
   B -- BIMP_MCP_ENV_FILE --> D[read that file]
-  B -- passed --> E
+  B -- passed --> O[read only BIMP_MCP_* options<br/>from bimp.env]
+  O --> E
   C --> E[BIMP_AUTH_PROVIDER<br/>or infer from BIMP_AUTH_KEY]
   D --> E
   E -- service --> S[bimp-auth token]
@@ -226,7 +227,7 @@ flowchart LR
   G --> W[bimp_api_write · write]
   G --> S[bimp_api_schema]
   G --> F[bimp_fetch_all / utilities]
-  R & W & F --> C[BimpClient<br/>BimpApiError · read-only retry · redacted telemetry]
+  R & W & F --> C[BimpClient<br/>BimpApiError · read-only retry · opt-in telemetry]
   C --> B[(BIMP API)]
 ```
 
@@ -334,21 +335,88 @@ Writes moved from `bimp_api` to `bimp_api_write`: calling `bimp_api` (or a direc
 
 ## Telemetry
 
-**Telemetry is disabled by default.** Opt in by setting `BIMP_MCP_LOG_FILE`; the
-server then records every BIMP API call as JSON Lines — one object per request with
-`ts`, `method`, `path`, `params` (truncated), `status`, `latencyMs`, and `bytes`.
-Auth credentials never pass through this path, so they are not logged. Sensitive keys
-inside `params` are redacted before logging: any key matching
-`secret|password|token|authorization|authkey|extraheaders` (case-insensitive, at any
-depth, including inside arrays) is written as `"***"`. When the variable is unset,
-logging is a no-op (nothing is written) and never throws.
+**Off by default, local only.** Telemetry writes JSON Lines to files on the machine
+that runs the server; nothing is sent anywhere. Its purpose is finding optimizations:
+which tools cost the agent the most context, which calls fail and why, which calls
+repeat, and how BIMP endpoints behave (latency, auth time, retries, 429s).
 
-```env
-BIMP_MCP_LOG_FILE=logs/session.jsonl
+Turn it on for every MCP client on a machine with one line in the settings file
+(read even by clients that pass their own auth env):
+
+```bash
+echo 'BIMP_MCP_TELEMETRY=on' >> ~/.config/bimp-mcp/bimp.env
 ```
 
-Summarise a log per endpoint (calls, p50/p95 latency, bytes, errors) with the
-`summarizeFile` helper in `src/request-log.ts`.
+Restart the clients; the server logs `bimp-mcp: telemetry on (<dir>)` to stderr.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `BIMP_MCP_TELEMETRY` | off | `on`, `1`, `true`, `yes` (any case) turn it on |
+| `BIMP_MCP_TELEMETRY_DIR` | `~/.local/state/bimp-mcp/telemetry` (`$XDG_STATE_HOME` respected) | directory for daily files `<host>-<YYYY-MM-DD>.jsonl` (UTC date) |
+| `BIMP_MCP_LOG_FILE` | — | write every event to this one file instead (wins over the directory; works without `BIMP_MCP_TELEMETRY`, as before 0.7.2) |
+
+The directory is created with mode `700` and files with `600`. If it cannot be
+created the server logs a warning and runs without telemetry; a failed write never
+affects a tool call.
+
+### Events
+
+Every line has `v: 2`, `ev`, `ts` (ISO, UTC) and `session` (one uuid per server process).
+
+| `ev` | When | Fields |
+|------|------|--------|
+| `session` | once, after the client's `initialize` | `server` (bimp-mcp version), `client` `{name, version}`, `auth` (`direct`/`service`), `writeSplit`, `readOnly`, `tools`, `node`, `platform`, `host` |
+| `tool` | each MCP tool call | `tool`, `op` (the operation named by `tool_name`/`tool`), `args` (shape), `fp` (fingerprint), `durationMs`, `ok`, `error` (kind), `outChars`, `truncated`, `items`, `requests`, `retries`, `refreshes`, `bimpMs`, `authMs`, `bimpBytes`, `call` |
+| `request` | each BIMP HTTP request | `call` (the tool call it belongs to, or `null`), `method`, `path`, `params` (shape), `status` (`0` on a network failure), `latencyMs`, `authMs`, `bytes`, `attempts`, `refreshed`, `error` |
+
+Error kinds: `unknown_tool`, `write_route`, `read_only`, `bimp_4xx`, `bimp_5xx`, `auth`,
+`transport`, `other`.
+
+**Privacy rule: shapes, not values.** Arguments and BIMP params are logged as their
+shape. Numbers, booleans and `null` are kept; strings become `"<str>"` or `"<uuid>"`;
+values under secret-like keys (`secret`, `password`, `token`, `authorization`,
+`authkey`, `extraHeaders`) become `"<secret>"`; arrays longer than 3 become
+`{ "$len": N, "$of": <shape of the first item> }`. Only these keys keep their text:
+`tool_name, tool, entity, mode, groupBy, fields, dateFrom, dateTo, period, currency`.
+`fp` is an HMAC-SHA256 of the full arguments with a per-machine salt
+(`~/.local/state/bimp-mcp/telemetry-salt`, mode `600`): equal calls on one machine get
+the same `fp`, but it cannot be reversed or matched across machines. Tool output is
+never logged, only its length.
+
+```mermaid
+flowchart LR
+  C[MCP client] -->|tools/call| T[runTool<br/>shape · fp · timer]
+  T --> H[handleToolCall]
+  H --> R[BimpClient.request<br/>attempts · refresh · authMs]
+  R --> B[(BIMP API)]
+  R -. request event .-> F[(daily JSONL<br/>host-date.jsonl)]
+  H --> X[formatResult<br/>items · truncated]
+  X --> T
+  T -. tool event .-> F
+  F --> P[bimp-mcp-telemetry<br/>report]
+```
+
+### Report
+
+```bash
+bimp-mcp-telemetry                       # this machine's telemetry directory
+bimp-mcp-telemetry ~/telemetry/m1 ~/telemetry/m4/m4-2026-12-09.jsonl
+bimp-mcp-telemetry --json --top 30 ~/telemetry/*
+npm run telemetry:report -- <paths>      # from a source checkout
+```
+
+Arguments are files or directories (`*.jsonl` one level deep). The markdown report
+has: overview (period, machines, clients, server versions, sessions), tools by context
+cost (≈tokens = characters / 4, an estimate; p50/p95 ms; truncated %; error %;
+requests per call), errors by kind, repeated identical calls (same session, tool and
+`fp`), BIMP endpoints (p50/p95 latency, auth time, retries, 429s, errors, MB), tool
+chains (which tool follows which) and unknown tool names. Files written before 0.7.2
+(`BIMP_MCP_LOG_FILE` request lines) are still read as endpoint data.
+
+**Collecting from several machines.** File names carry the host, so directories can
+be copied into one place without collisions, e.g.
+`rsync -a m4:.local/state/bimp-mcp/telemetry/ ~/telemetry/m4/`, then run the report
+on `~/telemetry`'s subdirectories together.
 
 ## Analytics: ABC & seasonality
 
