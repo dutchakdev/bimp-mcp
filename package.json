@@ -1,6 +1,6 @@
 {
   "name": "bimp-mcp",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "MCP server for BIMP ERP API — 251 operations generated from the OpenAPI spec behind 15 tools (read/write split, schema discovery), plus planning/accounting fields, bulk operations and analytics",
   "type": "module",
   "main": "dist/index.js",
