@@ -8,7 +8,9 @@ import {
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { BimpClient, type BimpClientConfig } from "./client.js";
+import { envFileFallback, resolveAuthConfig } from "./auth-config.js";
 import { generateTools, type ToolDefinition } from "./tool-generator.js";
 import {
   buildToolList,
@@ -23,21 +25,32 @@ import { loadSpec } from "./spec-loader.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const config: BimpClientConfig =
-  process.env.BIMP_AUTH_PROVIDER === "service"
-    ? {
-        authProvider: "service",
-        authUrl: process.env.BIMP_AUTH_URL ?? "",
-        authKey: process.env.BIMP_AUTH_KEY ?? "",
-        baseUrl: process.env.BIMP_BASE_URL,
-      }
-    : {
-        authProvider: "direct",
-        email: process.env.BIMP_EMAIL ?? "",
-        password: process.env.BIMP_PASSWORD ?? "",
-        companyCode: process.env.BIMP_COMPANY_CODE ?? "",
-        baseUrl: process.env.BIMP_BASE_URL,
-      };
+// Some MCP clients start servers without the config's `env` block, so fall back
+// to ~/.config/bimp-mcp/bimp.env (or BIMP_MCP_ENV_FILE). Passed variables win.
+const envFile = envFileFallback(process.env, homedir(), (path) => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+});
+Object.assign(process.env, envFile.values);
+if (envFile.loadedFrom) {
+  console.error(`bimp-mcp: loaded ${Object.keys(envFile.values).length} setting(s) from ${envFile.loadedFrom}`);
+}
+if (envFile.missing) {
+  console.error(`bimp-mcp: BIMP_MCP_ENV_FILE is not readable: ${envFile.missing}`);
+}
+
+let config: BimpClientConfig;
+try {
+  const auth = resolveAuthConfig(process.env);
+  config = auth.config;
+  console.error(`bimp-mcp: auth=${config.authProvider} (${auth.source})`);
+} catch (error) {
+  console.error(`bimp-mcp: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
 
 const { spec, shadowed } = loadSpec(resolve(__dirname, ".."));
 for (const op of shadowed) {

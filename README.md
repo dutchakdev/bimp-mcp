@@ -73,6 +73,79 @@ After an update, reconnect the server in your client (Claude Code: `/mcp` → `b
 
 > The `bimp-mcp` package on npmjs.com is stale (0.4.0); use the script or the GitHub Release asset.
 
+## Authentication
+
+Two modes:
+
+- **service** (recommended) — the token comes from the bimp-auth service (e.g. `https://platform.hey.ua/bimp-auth`). The key is issued for one company, so the company is fixed by the key; no BIMP password on the machine.
+- **direct** — log in with `BIMP_EMAIL` / `BIMP_PASSWORD` and select `BIMP_COMPANY_CODE`; `bimp_auth_switchCompany` can change it.
+
+| Env | Mode | Meaning |
+|-----|------|---------|
+| `BIMP_AUTH_PROVIDER` | both | `service` or `direct` (case and surrounding spaces ignored). Unset: `service` if `BIMP_AUTH_KEY` is set and `BIMP_EMAIL` is not, otherwise `direct`. Any other value stops the server with an error. |
+| `BIMP_AUTH_URL`, `BIMP_AUTH_KEY` | service | bimp-auth endpoint and consumer key (`token:read` scope) |
+| `BIMP_EMAIL`, `BIMP_PASSWORD`, `BIMP_COMPANY_CODE` | direct | BIMP login and company code |
+| `BIMP_BASE_URL` | both | default `https://app.bimpsoft.com` |
+| `BIMP_MCP_ENV_FILE` | both | settings file to read (see below) |
+
+**Settings file.** Some MCP clients start servers without the `env` block from their config. The server therefore also reads `~/.config/bimp-mcp/bimp.env` (`$XDG_CONFIG_HOME/bimp-mcp/bimp.env`) when the client passed no auth variables, or the file named by `BIMP_MCP_ENV_FILE` (always read; `~/` is expanded). Format is `KEY=value` per line (`export` and `# comments` allowed; quote a value that contains ` #`). Variables the client did pass always win; an empty value counts as not passed, so a config template with `BIMP_EMAIL=""` still picks up the file.
+
+```bash
+mkdir -p ~/.config/bimp-mcp && chmod 700 ~/.config/bimp-mcp
+cat > ~/.config/bimp-mcp/bimp.env <<'EOF'
+BIMP_AUTH_PROVIDER=service
+BIMP_AUTH_URL=https://platform.hey.ua/bimp-auth
+BIMP_AUTH_KEY=<key>
+BIMP_BASE_URL=https://app.bimpsoft.com
+EOF
+chmod 600 ~/.config/bimp-mcp/bimp.env
+```
+
+```mermaid
+flowchart LR
+  A[client env] --> B{auth vars passed<br/>or BIMP_MCP_ENV_FILE?}
+  B -- none passed --> C[read ~/.config/bimp-mcp/bimp.env]
+  B -- BIMP_MCP_ENV_FILE --> D[read that file]
+  B -- passed --> E
+  C --> E[BIMP_AUTH_PROVIDER<br/>or infer from BIMP_AUTH_KEY]
+  D --> E
+  E -- service --> S[bimp-auth token]
+  E -- direct --> L[login + selectCompany]
+  E -- other value --> X[exit 1 with error]
+```
+
+At startup the server logs where its settings came from and the chosen mode, e.g. `bimp-mcp: loaded 4 setting(s) from /Users/me/.config/bimp-mcp/bimp.env` and `bimp-mcp: auth=service (BIMP_AUTH_PROVIDER)`. If direct mode is chosen without credentials, the server still starts and lists its tools, but every ERP call fails with `Direct auth is not configured: BIMP_EMAIL and BIMP_PASSWORD are empty...` instead of a bare login error.
+
+**Codex in the ChatGPT desktop app.** Its cloud-environment runner starts MCP servers without the `env` block, so the server used to fall back to direct mode and fail with `BIMP login failed`. With the settings file in place (0.7.1+) it needs only the command; on 0.7.0 and older pass the file to Node yourself, before the script path:
+
+```toml
+[mcp_servers.bimp]
+command = "/path/to/node"
+args = [
+  "--env-file=/Users/me/.config/bimp-mcp/bimp.env",   # only needed before 0.7.1
+  "/Users/me/.local/share/bimp-mcp/current/node_modules/bimp-mcp/dist/index.js",
+]
+```
+
+That runner reads the MCP config only when it starts: after changing it, quit ChatGPT completely (⌘Q) and reopen it. A new chat thread is not enough.
+
+**Check.** `bimp_auth_listCompanies` shows what the server is connected to:
+
+```json
+{
+  "mode": "service",
+  "company": { "code": "000001220", "name": "HEYLOVE" },
+  "organizations": ["ТОВ ХЕЙЛАВ", "ФОП ..."],
+  "companies": [
+    { "code": "000001220", "name": "HEYLOVE", "active": true },
+    { "code": "000001398", "name": "NAILSMADE Shop", "active": false }
+  ],
+  "note": "..."
+}
+```
+
+`organizations` are the legal entities inside the company (ТОВ/ФОП), not companies. In service mode the active company comes from bimp-auth (`/v1/status`); if that call fails, `company` is `null` and the list is still returned. If reading organizations fails, `organizations` is `[]`. A failure of the company list itself (bad key, login error, `success: false`) is reported as a tool error. 0.7.0 returned `{ mode, activeOrganization, note }` here in service mode, where `activeOrganization` was the legal entity of the latest sales invoice.
+
 ## Quick Start (from source)
 
 ### Prerequisites
@@ -165,7 +238,7 @@ Annotated `readOnlyHint: true`, safe to auto-approve.
 |---|---|
 | `bimp_api` | Call any **read** operation (`tool_name`, `params`). Optional `fields` / `light` shrink list results. Reads are retried on 429/502/503/504 and network errors. |
 | `bimp_api_schema` | Describe operations (parameters, response fields) by `tool_name` or `entity`. |
-| `bimp_auth_listCompanies` | List accessible companies. |
+| `bimp_auth_listCompanies` | Auth mode, active company (code + name), its organizations (legal entities), and every company on the account with `active` marked. See "Authentication". |
 | `bimp_fetch_all` | Auto-paginate any readList (offset, cursor, page; `data` / `data.rows` / `data.items` shapes). Offset pages are fetched concurrently (`pageConcurrency`, 1-8, default 4). Required body fields (e.g. `period`) go in `filters`. `enrich` fetches full details per record; `fields` / `light` project results. Returns `{ items, count, skip, hasMore }`; with `limit`, `hasMore` tells whether more items follow. Every pager stops after 1000 pages, then returns `hasMore: true` and a `_warning`. Accepts read operations only. |
 | `bimp_batch_read` | Parallel read of full details for an array of UUIDs. Accepts read operations only. |
 | `bimp_nomenclature_findByArticle` | Find nomenclature records by article/SKU with local filtering. |
@@ -206,7 +279,7 @@ Annotated `destructiveHint: true`, keep them on prompt. Hidden and rejected in r
 | `bimp_nomenclatures_upsert` | Create or update a product via the extended endpoint. |
 | `bimp_priceList_syncPrices` | Sync a price list to a target price map: reads existing prices, creates or updates only the missing or different ones. Dry run by default (returns the plan); `apply: true` writes. |
 
-`bimp_auth_switchCompany` changes the session company, not ERP data. It is neither read-only nor destructive and stays available in read-only mode.
+`bimp_auth_switchCompany` changes the session company, not ERP data. It is neither read-only nor destructive and stays available in read-only mode. It works in direct auth only; in service mode the bimp-auth key fixes the company.
 
 Generated names such as `bimp_salesInvoice_readList` can still be called directly for backward compatibility. Direct **read** names work in every mode. In the default split mode a direct **write** name (e.g. `bimp_salesInvoice_create`) is refused before any request with `bimp_salesInvoice_create is a write operation. Use bimp_api_write.`; legacy mode (`BIMP_MCP_WRITE_SPLIT=false`) still runs it; read-only mode refuses it like every other write.
 
@@ -276,10 +349,6 @@ BIMP_MCP_LOG_FILE=logs/session.jsonl
 
 Summarise a log per endpoint (calls, p50/p95 latency, bytes, errors) with the
 `summarizeFile` helper in `src/request-log.ts`.
-
-> In **service auth** mode, `bimp_auth_listCompanies` returns the active-company
-> context (`{ mode, activeOrganization, note }`) instead of an opaque error,
-> since the company is fixed by the auth-service token.
 
 ## Analytics: ABC & seasonality
 

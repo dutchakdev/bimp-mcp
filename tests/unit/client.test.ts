@@ -342,17 +342,20 @@ describe("BimpClient", () => {
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it("should reject company listing when auth service provides the company token", async () => {
+  it("should list companies with the company token from the auth service", async () => {
     const client = new BimpClient({
       authProvider: "service",
       authUrl: "https://auth.example",
       authKey: "consumer-key",
     });
+    const companies = [{ code: "000001220", name: "HEYLOVE", uuid: "u1" }];
+    mockFetch
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ accessToken: "company-token", version: 1 }) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ success: true, data: companies }) });
 
-    await expect(client.listCompanies()).rejects.toThrow(
-      "Company listing is only available in direct auth mode"
-    );
-    expect(mockFetch).not.toHaveBeenCalled();
+    await expect(client.listCompanies()).resolves.toEqual(companies);
+    expect(mockFetch.mock.calls[1][0]).toBe("https://app.bimpsoft.com/org2/company/api-readDetailedList");
+    expect(mockFetch.mock.calls[1][1].headers["access-token"]).toBe("company-token");
   });
 
   it("should handle GET requests with query params", async () => {

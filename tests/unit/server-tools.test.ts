@@ -547,3 +547,28 @@ describe("suggestToolNames", () => {
     expect(out.length).toBeLessThanOrEqual(10);
   });
 });
+
+describe("bimp_auth_listCompanies", () => {
+  it("returns the company context: the pinned company, its legal entities and the account's companies", async () => {
+    const ctx = makeCtx();
+    vi.mocked(ctx.client.describeCompany).mockResolvedValue({
+      mode: "service",
+      company: { code: "000001220", name: "HEYLOVE" },
+      organizations: ["ТОВ ХЕЙЛАВ"],
+      companies: [{ code: "000001220", name: "HEYLOVE", active: true }],
+      note: "n",
+    });
+    const r = await handleToolCall(ctx, "bimp_auth_listCompanies", {});
+    expect(r.isError).toBeUndefined();
+    expect(JSON.parse(text(r)).company).toEqual({ code: "000001220", name: "HEYLOVE" });
+  });
+
+  it("reports the real failure instead of answering with a fallback", async () => {
+    const ctx = makeCtx();
+    vi.mocked(ctx.client.describeCompany).mockRejectedValue(new Error("BIMP auth service error: 403 on GET /v1/token"));
+    const r = await handleToolCall(ctx, "bimp_auth_listCompanies", {});
+    expect(r.isError).toBe(true);
+    expect(text(r)).toContain("403 on GET /v1/token");
+    expect(ctx.client.listCompanies).not.toHaveBeenCalled();
+  });
+});

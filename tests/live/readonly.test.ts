@@ -161,4 +161,14 @@ describe.skipIf(!live)("live read-only (service mode)", () => {
       }
     }
   });
+
+  it("bimp_auth_listCompanies names the company bimp-auth pins, not a legal entity", async () => {
+    const res = await json("bimp_auth_listCompanies", {});
+    expect(res.mode).toBe("service");
+    expect(res.company?.code).toMatch(/^\d+$/);
+    const active = res.companies.filter((c: { active: boolean }) => c.active);
+    expect(active).toHaveLength(1);
+    expect(active[0]).toMatchObject({ code: res.company.code, name: res.company.name });
+    expect(Array.isArray(res.organizations)).toBe(true);
+  });
 });

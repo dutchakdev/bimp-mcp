@@ -286,7 +286,9 @@ export function buildToolList(ctx: ServerContext): Tool[] {
     },
     {
       name: "bimp_auth_listCompanies",
-      description: "List all companies accessible to the current user",
+      description:
+        "Show which BIMP company requests run against: auth mode, the active company (code + name), " +
+        "its organizations (legal entities such as ТОВ/ФОП — not companies), and every company on the account with `active` marked",
       inputSchema: { type: "object", properties: {} },
       annotations: READ_ANNOTATIONS,
     },
@@ -401,12 +403,7 @@ export async function handleToolCall(
 ): Promise<CallToolResult> {
   try {
     if (name === "bimp_auth_listCompanies") {
-      try {
-        return text(formatResult(await ctx.client.listCompanies()));
-      } catch {
-        // Service mode (or listing unavailable): return active-company context instead.
-        return text(formatResult(await ctx.client.describeCompany()));
-      }
+      return text(formatResult(await ctx.client.describeCompany()));
     }
     if (name === "bimp_auth_switchCompany") {
       await ctx.client.switchCompany(args.codeOrUuid as string);

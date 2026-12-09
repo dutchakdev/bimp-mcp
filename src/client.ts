@@ -50,9 +50,26 @@ interface AuthProvider {
   getCompanyAccessToken(): Promise<CompanyAccessToken>;
   handleRejectedToken(token: CompanyAccessToken, context: AuthFailureContext): Promise<void>;
   isRejectedTokenStatus(status: number): boolean;
-  listCompanies(): Promise<unknown>;
+  /** Code (or uuid, after a switch by uuid) of the company the token belongs to. */
+  activeCompany(): Promise<string | null>;
   switchCompany(codeOrUuid: string): Promise<void>;
 }
+
+/** What `bimp_auth_listCompanies` returns: the company, its legal entities, and the account's companies. */
+export interface CompanyContext {
+  mode: "direct" | "service";
+  /** The company requests run against; null when it cannot be determined. */
+  company: { code: string; name: string | null } | null;
+  /** Legal entities (ТОВ/ФОП) inside the active company — not companies. */
+  organizations: string[];
+  companies: Array<{ code: string; name: string; active: boolean }>;
+  note: string;
+}
+
+export const DIRECT_AUTH_MISSING =
+  "Direct auth is not configured: BIMP_EMAIL and BIMP_PASSWORD are empty. " +
+  "To use bimp-auth instead, set BIMP_AUTH_PROVIDER=service with BIMP_AUTH_URL and BIMP_AUTH_KEY " +
+  "(in the MCP client's env or in ~/.config/bimp-mcp/bimp.env).";
 
 type BimpFetch = (
   method: string,
@@ -184,25 +201,68 @@ export class BimpClient {
     await this.authProvider.switchCompany(codeOrUuid);
   }
 
-  async listCompanies(): Promise<unknown> {
-    return this.authProvider.listCompanies();
+  /** Companies on the account. The company token is enough, so this works in both auth modes. */
+  async listCompanies(): Promise<unknown[]> {
+    const res = (await this.request("POST", "/org2/company/api-readDetailedList", {})) as {
+      success?: boolean;
+      message?: unknown;
+      data?: unknown;
+    } | null;
+    // A 200 with success:false (or no list) is a failure, not "zero companies".
+    if (res?.success === false || !Array.isArray(res?.data)) {
+      const reason = typeof res?.message === "string" && res.message ? res.message : "unexpected response";
+      throw new Error(`BIMP company list failed: ${reason}`);
+    }
+    return res.data;
   }
 
-  async describeCompany(): Promise<{ mode: "direct" | "service"; activeOrganization: string; note: string }> {
-    let activeOrganization = "(unknown)";
-    try {
-      const res = (await this.request("POST", "/org2/salesInvoice/api-readList", {
-        pagination: { offset: 0, count: 1 },
-      })) as { data?: Array<{ organization?: { name?: string } }> };
-      activeOrganization = res.data?.[0]?.organization?.name ?? "(unknown)";
-    } catch {
-      // best effort — describing the company must never throw
-    }
+  /**
+   * The company list is required (its errors propagate); the active code and
+   * the organizations are best-effort and degrade to null / [].
+   */
+  async describeCompany(): Promise<CompanyContext> {
+    const [rows, activeRef, organizations] = await Promise.all([
+      this.listCompanies(),
+      this.authProvider.activeCompany().catch(() => null),
+      this.readOrganizationNames().catch(() => [] as string[]),
+    ]);
+
+    const list = (Array.isArray(rows) ? rows : []) as Array<{ code?: string; name?: string; uuid?: string }>;
+    const companies = list.map((r) => ({
+      code: String(r.code ?? ""),
+      name: String(r.name ?? ""),
+      active: activeRef !== null && (r.code === activeRef || r.uuid === activeRef),
+    }));
+    const activeRow = companies.find((c) => c.active);
+    const company = activeRow
+      ? { code: activeRow.code, name: activeRow.name }
+      : activeRef !== null
+        ? { code: activeRef, name: null }
+        : null;
+
+    const entities = '"organizations" are the legal entities (ТОВ/ФОП) inside the company, not companies.';
     const note =
       this.mode === "service"
-        ? "Service auth mode: the company is fixed by the auth-service token; listing/switching companies is unavailable. activeOrganization is derived from your data."
-        : "Direct auth mode. Use bimp_auth_listCompanies output above for the full list.";
-    return { mode: this.mode, activeOrganization, note };
+        ? `Service auth mode: bimp-auth pins the company; switching is unavailable here, use a bimp-auth key issued for another company. ${entities}`
+        : `Direct auth mode: switch with bimp_auth_switchCompany({ codeOrUuid }). ${entities}`;
+    return { mode: this.mode, company, organizations, companies, note };
+  }
+
+  private async readOrganizationNames(): Promise<string[]> {
+    const PAGE = 100;
+    const MAX_PAGES = 20;
+    const names: string[] = [];
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const res = (await this.request("POST", "/org2/organization/api-readList", {
+        pagination: { offset: page * PAGE, count: PAGE },
+      })) as { data?: Array<{ name?: unknown }> };
+      const rows = Array.isArray(res.data) ? res.data : [];
+      for (const o of rows) {
+        if (typeof o.name === "string" && o.name) names.push(o.name);
+      }
+      if (rows.length < PAGE) break;
+    }
+    return names;
   }
 
   private async executeRequest(
@@ -321,11 +381,23 @@ function entryFor(
 class DirectAuthProvider implements AuthProvider {
   private tokens: TokenState | null = null;
   private loginPromise: Promise<void> | null = null;
+  private active: string;
 
   constructor(
     private readonly config: DirectBimpClientConfig,
     private readonly fetchBimp: BimpFetch
-  ) {}
+  ) {
+    this.active = config.companyCode;
+  }
+
+  async activeCompany(): Promise<string | null> {
+    return this.active || null;
+  }
+
+  /** selectCompany body for the active company: UUIDs contain "-", codes do not. */
+  private selectBody(ref: string = this.active): Record<string, string> {
+    return ref.includes("-") ? { uuid: ref } : { code: ref };
+  }
 
   async getCompanyAccessToken(): Promise<CompanyAccessToken> {
     await this.ensureAuthenticated();
@@ -344,14 +416,10 @@ class DirectAuthProvider implements AuthProvider {
     if (!this.tokens) {
       throw new Error("Must be logged in before switching company");
     }
-    const body: Record<string, string> = codeOrUuid.includes("-")
-      ? { uuid: codeOrUuid }
-      : { code: codeOrUuid };
-
     const resp = await this.fetchBimp(
       "POST",
       "/org2/auth/api-selectCompany",
-      body,
+      this.selectBody(codeOrUuid),
       { "access-token": this.tokens.accessToken }
     );
     const json = (await resp.json()) as {
@@ -362,18 +430,7 @@ class DirectAuthProvider implements AuthProvider {
       throw new Error("Failed to switch company");
     }
     this.tokens.companyAccessToken = json.data.companyAccessToken;
-  }
-
-  async listCompanies(): Promise<unknown> {
-    await this.ensureAuthenticated();
-    const resp = await this.fetchBimp(
-      "POST",
-      "/org2/company/api-readDetailedList",
-      {},
-      { "access-token": this.tokens!.accessToken }
-    );
-    const json = (await resp.json()) as { success: boolean; data: unknown };
-    return json.data;
+    this.active = codeOrUuid;
   }
 
   private async ensureAuthenticated(): Promise<void> {
@@ -391,6 +448,9 @@ class DirectAuthProvider implements AuthProvider {
   }
 
   private async login(): Promise<void> {
+    if (!this.config.email || !this.config.password) {
+      throw new Error(DIRECT_AUTH_MISSING);
+    }
     const loginResp = await this.fetchBimp(
       "POST",
       "/org2/auth/api-login",
@@ -402,13 +462,15 @@ class DirectAuthProvider implements AuthProvider {
       data: { accessToken: string; refreshToken: string };
     };
     if (!loginJson.success) {
-      throw new Error("BIMP login failed");
+      throw new Error(
+        "BIMP login failed: check BIMP_EMAIL/BIMP_PASSWORD, or use bimp-auth with BIMP_AUTH_PROVIDER=service"
+      );
     }
 
     const selectResp = await this.fetchBimp(
       "POST",
       "/org2/auth/api-selectCompany",
-      { code: this.config.companyCode },
+      this.selectBody(),
       { "access-token": loginJson.data.accessToken }
     );
     const selectJson = (await selectResp.json()) as {
@@ -454,7 +516,7 @@ class DirectAuthProvider implements AuthProvider {
       const selectResp = await this.fetchBimp(
         "POST",
         "/org2/auth/api-selectCompany",
-        { code: this.config.companyCode },
+        this.selectBody(),
         { "access-token": refreshJson.data.accessToken }
       );
       const selectJson = (await selectResp.json()) as {
@@ -528,8 +590,9 @@ class ServiceAuthProvider implements AuthProvider {
     throw new Error("Company switching is not available when BIMP_AUTH_PROVIDER=service");
   }
 
-  async listCompanies(): Promise<unknown> {
-    throw new Error("Company listing is only available in direct auth mode");
+  async activeCompany(): Promise<string | null> {
+    const status = (await this.requestJson("GET", "/v1/status")) as { companyCode?: unknown };
+    return typeof status.companyCode === "string" && status.companyCode ? status.companyCode : null;
   }
 
   private async requestJson(

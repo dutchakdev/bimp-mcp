@@ -202,8 +202,8 @@ To update a kit, add `uuid`. Reference GUIDs above are Ukrainian defaults (Бе�
 
 | Tool | Purpose |
 |------|---------|
-| `bimp_auth_listCompanies` | List accessible companies |
-| `bimp_auth_switchCompany` | Switch by code or UUID |
+| `bimp_auth_listCompanies` | Auth mode, active company (code + name), its `organizations` (legal entities ТОВ/ФОП — not companies), all companies with `active` marked |
+| `bimp_auth_switchCompany` | Switch by code or UUID (direct auth only; a bimp-auth key pins its company) |
 
 ## Common Workflows
 
