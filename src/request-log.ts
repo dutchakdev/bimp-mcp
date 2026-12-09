@@ -1,38 +1,16 @@
-import { appendFileSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
-export type LogEntry = {
-  ts: string; method: string; path: string; params: string;
-  status: number; latencyMs: number; bytes: number;
-};
+/**
+ * Per-endpoint roll-up of request lines. Reads both formats: v1 lines from
+ * releases before 0.7.2 (`params` as a string) and v2 `ev: "request"` events.
+ * Session and tool events carry no `path` and are skipped.
+ */
+export type RequestLine = { path: string; status: number; latencyMs: number; bytes: number };
 
 export type SummaryRow = {
   path: string; calls: number; p50: number; p95: number;
   totalBytes: number; errors: number;
 };
-
-const SENSITIVE_KEY = /secret|password|token|authorization|authkey|extraheaders/i;
-
-export function redactParams(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(redactParams);
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = SENSITIVE_KEY.test(k) ? "***" : redactParams(v);
-    }
-    return out;
-  }
-  return value;
-}
-
-export function logRequest(entry: LogEntry): void {
-  const file = process.env.BIMP_MCP_LOG_FILE;
-  if (!file) return;
-  try {
-    appendFileSync(file, JSON.stringify(entry) + "\n");
-  } catch {
-    // telemetry must never break the request path
-  }
-}
 
 function pct(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -41,12 +19,13 @@ function pct(sorted: number[], p: number): number {
 }
 
 export function summarize(lines: string[]): SummaryRow[] {
-  const groups = new Map<string, LogEntry[]>();
+  const groups = new Map<string, RequestLine[]>();
   for (const raw of lines) {
     if (!raw.trim()) continue;
-    let e: LogEntry;
-    try { e = JSON.parse(raw) as LogEntry; } catch { continue; }
+    let e: RequestLine & { ev?: unknown };
+    try { e = JSON.parse(raw) as RequestLine & { ev?: unknown }; } catch { continue; }
     if (!e || typeof e.path !== "string") continue;
+    if (e.ev !== undefined && e.ev !== "request") continue;
     if (!groups.has(e.path)) groups.set(e.path, []);
     groups.get(e.path)!.push(e);
   }

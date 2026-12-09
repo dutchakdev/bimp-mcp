@@ -1,5 +1,5 @@
 import nodeFetch from "node-fetch";
-import { logRequest, redactParams } from "./request-log.js";
+import { getTelemetry, recordRequest } from "./telemetry.js";
 import { toBimpApiError } from "./errors.js";
 
 function _fetch(url: string | URL, init?: RequestInit): Promise<Response> {
@@ -137,22 +137,44 @@ export class BimpClient {
     params: Record<string, unknown> = {},
     options?: { timeout?: number; retry?: boolean }
   ): Promise<unknown> {
-    const start = Date.now();
+    const start = performance.now();
     const maxAttempts = options?.retry ? MAX_ATTEMPTS : 1;
+    let authMs = 0;
+    let refreshed = false;
+    const record = (status: number, bytes: () => number, attempts: number, error?: "transport") => {
+      if (!getTelemetry()) return;
+      recordRequest({
+        method,
+        path,
+        params,
+        status,
+        latencyMs: Math.round(performance.now() - start),
+        authMs: Math.round(authMs),
+        bytes: bytes(),
+        attempts,
+        refreshed,
+        error,
+      });
+    };
+
+    const authStart = performance.now();
     let token = await this.authProvider.getCompanyAccessToken();
+    authMs += performance.now() - authStart;
 
     for (let attempt = 1; ; attempt++) {
       let result: RequestResult;
       try {
-        ({ result, token } = await this.sendWithTokenRefresh(
-          method, path, params, token, options?.timeout
-        ));
+        const sent = await this.sendWithTokenRefresh(method, path, params, token, options?.timeout);
+        ({ result, token } = sent);
+        authMs += sent.authMs;
+        refreshed ||= sent.refreshed;
       } catch (err) {
         if (err instanceof TransportError) {
           if (attempt < maxAttempts) {
             await sleep(this.backoffMs(attempt, undefined));
             continue;
           }
+          record(0, () => 0, attempt, "transport");
           throw err.cause;
         }
         throw err;
@@ -163,7 +185,7 @@ export class BimpClient {
         continue;
       }
 
-      logRequest(entryFor(method, path, params, result.status, start, result.data));
+      record(result.status, () => responseBytes(result), attempt);
       if (!result.ok) {
         throw toBimpApiError(result.status, method, path, result.errorBody);
       }
@@ -186,15 +208,17 @@ export class BimpClient {
     params: Record<string, unknown>,
     token: CompanyAccessToken,
     timeout?: number
-  ): Promise<{ result: RequestResult; token: CompanyAccessToken }> {
+  ): Promise<{ result: RequestResult; token: CompanyAccessToken; refreshed: boolean; authMs: number }> {
     const result = await this.executeRequest(method, path, params, token, timeout);
     if (!this.authProvider.isRejectedTokenStatus(result.status)) {
-      return { result, token };
+      return { result, token, refreshed: false, authMs: 0 };
     }
+    const authStart = performance.now();
     await this.authProvider.handleRejectedToken(token, { path });
     const newToken = await this.authProvider.getCompanyAccessToken();
+    const authMs = performance.now() - authStart;
     const retried = await this.executeRequest(method, path, params, newToken, timeout);
-    return { result: retried, token: newToken };
+    return { result: retried, token: newToken, refreshed: true, authMs };
   }
 
   async switchCompany(codeOrUuid: string): Promise<void> {
@@ -360,22 +384,14 @@ export class BimpClient {
   }
 }
 
-function entryFor(
-  method: string,
-  path: string,
-  params: Record<string, unknown>,
-  status: number,
-  start: number,
-  data: unknown
-) {
-  let bytes = 0;
-  try { bytes = JSON.stringify(data).length; } catch { /* ignore */ }
-  return {
-    ts: new Date(start).toISOString(),
-    method, path,
-    params: JSON.stringify(redactParams(params)).slice(0, 300),
-    status, latencyMs: Date.now() - start, bytes,
-  };
+/** Response size for telemetry; computed only when telemetry is on. */
+function responseBytes(result: RequestResult): number {
+  if (!result.ok) return result.errorBody.length;
+  try {
+    return JSON.stringify(result.data)?.length ?? 0;
+  } catch {
+    return 0;
+  }
 }
 
 class DirectAuthProvider implements AuthProvider {

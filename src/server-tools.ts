@@ -5,6 +5,7 @@ import { getListItems } from "./list-shape.js";
 import type { Access, ToolDefinition } from "./tool-generator.js";
 import { describeEntity, describeOperation, listEntities } from "./schema-describe.js";
 import { project, type UtilityTool } from "./utilities.js";
+import { getTelemetry, noteResult } from "./telemetry.js";
 
 /**
  * Maximum response size in characters. MCP clients have tool result size
@@ -90,9 +91,10 @@ export function formatResult(
   hint: TruncationHint = NEUTRAL_HINT
 ): string {
   const json = JSON.stringify(result) ?? "null";
+  const list = getListItems(result);
+  if (list) noteResult({ items: list.items.length });
   if (json.length <= maxSize) return json;
 
-  const list = getListItems(result);
   if (list) {
     const total = list.items.length;
     const build = (n: number) => {
@@ -117,9 +119,13 @@ export function formatResult(
       else hi = mid - 1;
     }
     const out = build(lo);
-    if (out.length <= maxSize) return out;
+    if (out.length <= maxSize) {
+      noteResult({ truncated: { total, returned: lo } });
+      return out;
+    }
   }
 
+  noteResult({ truncated: "raw" });
   return (
     json.slice(0, maxSize) +
     "... [TRUNCATED: response exceeded size limit. Use limit or filters to reduce result size.]"
@@ -394,6 +400,18 @@ async function executeOp(
     }
   }
   return text(formatResult(result, MAX_RESPONSE_SIZE, TRUNCATION_HINTS.bimp_api));
+}
+
+/** handleToolCall, recorded as a telemetry tool event when telemetry is on. */
+export function trackedToolCall(
+  ctx: ServerContext,
+  name: string,
+  args: Record<string, unknown>
+): Promise<CallToolResult> {
+  const telemetry = getTelemetry();
+  return telemetry
+    ? telemetry.runTool(name, args, () => handleToolCall(ctx, name, args))
+    : handleToolCall(ctx, name, args);
 }
 
 export async function handleToolCall(

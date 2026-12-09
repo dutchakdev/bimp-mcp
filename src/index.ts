@@ -14,11 +14,12 @@ import { envFileFallback, resolveAuthConfig } from "./auth-config.js";
 import { generateTools, type ToolDefinition } from "./tool-generator.js";
 import {
   buildToolList,
-  handleToolCall,
   modeLine,
   parseFlags,
+  trackedToolCall,
   type ServerContext,
 } from "./server-tools.js";
+import { initTelemetry, resolveTelemetrySink } from "./telemetry.js";
 import { PROMPT_TEXTS } from "./prompts.js";
 import { buildUtilities } from "./build-utilities.js";
 import { loadSpec } from "./spec-loader.js";
@@ -40,6 +41,15 @@ if (envFile.loadedFrom) {
 }
 if (envFile.missing) {
   console.error(`bimp-mcp: BIMP_MCP_ENV_FILE is not readable: ${envFile.missing}`);
+}
+
+// After the env-file fallback, so BIMP_MCP_TELEMETRY=on in bimp.env applies to every client.
+const telemetry = initTelemetry(process.env, homedir());
+if (telemetry) {
+  const sink = resolveTelemetrySink(process.env, homedir());
+  console.error(`bimp-mcp: telemetry on (${sink?.kind === "file" ? sink.path : sink?.dir})`);
+} else if (resolveTelemetrySink(process.env, homedir())) {
+  console.error("bimp-mcp: telemetry requested but its directory is not writable; running without it");
 }
 
 let config: BimpClientConfig;
@@ -109,8 +119,26 @@ lowLevelServer.setRequestHandler(ListToolsRequestSchema, async () => ({
 }));
 
 lowLevelServer.setRequestHandler(CallToolRequestSchema, async (request) =>
-  handleToolCall(ctx, request.params.name, (request.params.arguments ?? {}) as Record<string, unknown>)
+  trackedToolCall(ctx, request.params.name, (request.params.arguments ?? {}) as Record<string, unknown>)
 );
+
+// One session event per process, once the client has said who it is.
+// Deferred a tick: when a client pipelines `initialize` and `initialized`
+// together, the SDK runs this hook before it has stored the client info.
+lowLevelServer.oninitialized = () => {
+  if (!telemetry) return;
+  setTimeout(() => {
+    const client = lowLevelServer.getClientVersion();
+    telemetry.started({
+      server: version,
+      client: client ? { name: client.name, version: client.version } : null,
+      auth: config.authProvider === "service" ? "service" : "direct",
+      writeSplit: flags.writeSplit,
+      readOnly: flags.readOnly,
+      tools: buildToolList(ctx).length,
+    });
+  }, 0);
+};
 
 async function main() {
   const transport = new StdioServerTransport();

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, readdirSync, statSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +16,10 @@ import {
   type RequestRecord,
 } from "../../src/telemetry.js";
 import { BimpApiError, READ_ONLY_COPY } from "../../src/errors.js";
-import { DIRECT_AUTH_MISSING } from "../../src/client.js";
+import { BimpClient, DIRECT_AUTH_MISSING } from "../../src/client.js";
+import { trackedToolCall, type ServerContext } from "../../src/server-tools.js";
+import type { ToolDefinition } from "../../src/tool-generator.js";
+import { summarize } from "../../src/request-log.js";
 
 const UUID = "7f2c1e9a-3b4d-4c5e-8f60-112233445566";
 const HOME = "/home/u";
@@ -113,6 +116,15 @@ describe("shapeOf", () => {
       fields: ["uuid", "name", "article", "price"],
       dateFrom: "2026-01-01",
       params: { tool: "bimp_x", comment: "<str>" },
+    });
+  });
+
+  it("hides secret-looking keys whatever the value", () => {
+    expect(shapeOf({ secret: 42, password: "p", extraHeaders: { X: "y" }, url: "u" })).toEqual({
+      secret: "<secret>",
+      password: "<secret>",
+      extraHeaders: "<secret>",
+      url: "<str>",
     });
   });
 
@@ -360,5 +372,175 @@ describe("initTelemetry", () => {
     writeFileSync(blocker, "x");
     expect(initTelemetry({ BIMP_MCP_TELEMETRY: "on", BIMP_MCP_TELEMETRY_DIR: join(blocker, "sub"), XDG_STATE_HOME: tmp }, tmp)).toBeNull();
     expect(getTelemetry()).toBeNull();
+  });
+});
+
+describe("wiring: client and tool calls", () => {
+  const mockFetch = vi.fn();
+  const PATH = "/org2/salesInvoice/api-readList";
+  const okResp = (data: unknown = []) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ success: true, data }),
+  });
+  const errResp = (status: number, body = "{}") => ({
+    ok: false,
+    status,
+    headers: { get: () => null },
+    text: async () => body,
+    json: async () => JSON.parse(body),
+  });
+  const newClient = () =>
+    new BimpClient({ email: "e@x", password: "p", companyCode: "000001", retryBaseMs: 0 });
+  const readDef: ToolDefinition = {
+    name: "bimp_salesInvoice_readList",
+    description: "",
+    inputSchema: { type: "object", properties: {} },
+    metadata: {
+      method: "POST",
+      path: PATH,
+      tag: "SalesInvoice",
+      paginationType: "offset",
+      pathParams: [],
+      access: "read",
+      listShape: "array",
+      summary: "",
+    },
+  };
+  let events: Array<Record<string, unknown>>;
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", mockFetch);
+    mockFetch.mockReset();
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, data: { accessToken: "at", refreshToken: "rt" } }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, data: { companyAccessToken: "cat" } }),
+      });
+    events = [];
+    setTelemetry(
+      new Telemetry({
+        sink: { kind: "file", path: "/f" },
+        salt: "s",
+        write: (_p, line) => events.push(JSON.parse(line)),
+      })
+    );
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const requests = () => events.filter((e) => e.ev === "request");
+
+  it("records attempts after a retried 503 and auth time", async () => {
+    mockFetch.mockResolvedValueOnce(errResp(503)).mockResolvedValueOnce(okResp());
+    await newClient().request("POST", PATH, { count: 5 }, { retry: true });
+    expect(requests()).toHaveLength(1);
+    const r = requests()[0];
+    expect(r).toMatchObject({ method: "POST", path: PATH, status: 200, attempts: 2, refreshed: false });
+    expect(r.params).toEqual({ count: 5 });
+    expect(typeof r.authMs).toBe("number");
+    expect(r.authMs as number).toBeGreaterThanOrEqual(0);
+    expect(typeof r.latencyMs).toBe("number");
+    expect(r.bytes as number).toBeGreaterThan(0);
+  });
+
+  it("records a token refresh after a 401", async () => {
+    mockFetch
+      .mockResolvedValueOnce(errResp(401, ""))
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, data: { accessToken: "at2", refreshToken: "rt2" } }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ success: true, data: { companyAccessToken: "cat2" } }),
+      })
+      .mockResolvedValueOnce(okResp());
+    await newClient().request("POST", PATH, {});
+    expect(requests()).toHaveLength(1);
+    expect(requests()[0]).toMatchObject({ status: 200, attempts: 1, refreshed: true });
+  });
+
+  it("shapes params, hiding secrets", async () => {
+    mockFetch.mockResolvedValueOnce(okResp());
+    await newClient().request("POST", "/org2/webhook/api-upsert", {
+      secret: "s",
+      url: "https://hook",
+      extraHeaders: { X: "y" },
+    });
+    expect(requests()[0].params).toEqual({ secret: "<secret>", url: "<str>", extraHeaders: "<secret>" });
+  });
+
+  it("records a transport failure as status 0", async () => {
+    mockFetch.mockRejectedValueOnce(new TypeError("fetch failed"));
+    await expect(newClient().request("POST", PATH, {})).rejects.toThrow("fetch failed");
+    expect(requests()).toHaveLength(1);
+    expect(requests()[0]).toMatchObject({ status: 0, error: "transport", attempts: 1 });
+  });
+
+  it("records a BIMP error status", async () => {
+    mockFetch.mockResolvedValueOnce(errResp(422, '{"errors":["bad"]}'));
+    await expect(newClient().request("POST", PATH, {})).rejects.toThrow("BIMP 422");
+    expect(requests()[0]).toMatchObject({ status: 422, attempts: 1 });
+  });
+
+  it("trackedToolCall reports truncation and items for an oversized list", async () => {
+    const rows = Array.from({ length: 3000 }, (_, i) => ({ uuid: UUID, name: `row ${i} `.repeat(4) }));
+    mockFetch.mockResolvedValueOnce(okResp(rows));
+    const ctx: ServerContext = {
+      client: newClient(),
+      tools: [readDef],
+      toolMap: new Map([[readDef.name, readDef]]),
+      utilities: [],
+      readOnly: false,
+      writeSplit: true,
+    };
+    const res = await trackedToolCall(ctx, "bimp_api", {
+      tool_name: "bimp_salesInvoice_readList",
+      params: { pagination: { offset: 0, count: 100 } },
+    });
+    expect(res.isError).toBeFalsy();
+    const tool = events.find((e) => e.ev === "tool")!;
+    expect(tool).toMatchObject({
+      tool: "bimp_api",
+      op: "bimp_salesInvoice_readList",
+      ok: true,
+      requests: 1,
+      items: 3000,
+    });
+    const truncated = tool.truncated as { total: number; returned: number };
+    expect(truncated.total).toBe(3000);
+    expect(truncated.returned).toBeLessThan(3000);
+    expect(requests()[0].call).toBe(tool.call);
+  });
+
+  it("trackedToolCall calls straight through when telemetry is off", async () => {
+    setTelemetry(null);
+    const ctx: ServerContext = {
+      client: newClient(),
+      tools: [],
+      toolMap: new Map(),
+      utilities: [],
+      readOnly: false,
+      writeSplit: true,
+    };
+    const res = await trackedToolCall(ctx, "nope", {});
+    expect(res.isError).toBe(true);
+    expect(events).toEqual([]);
+  });
+
+  it("summarize reads v2 request lines and ignores tool/session lines", () => {
+    const lines = [
+      JSON.stringify({ v: 2, ev: "session", ts: "t", session: "s", server: "0.7.2" }),
+      JSON.stringify({ v: 2, ev: "tool", ts: "t", session: "s", tool: "bimp_api", durationMs: 9 }),
+      JSON.stringify({ v: 2, ev: "request", ts: "t", session: "s", call: null, method: "POST", path: "/a", params: {}, status: 200, latencyMs: 100, bytes: 10 }),
+      JSON.stringify({ ts: "t", method: "POST", path: "/a", params: "{}", status: 500, latencyMs: 300, bytes: 20 }),
+    ];
+    const rows = summarize(lines);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ path: "/a", calls: 2, totalBytes: 30, errors: 1 });
   });
 });

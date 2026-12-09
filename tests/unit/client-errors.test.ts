@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { existsSync, rmSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BimpClient } from "../../src/client.js";
 import { BimpApiError } from "../../src/errors.js";
+import { initTelemetry, setTelemetry } from "../../src/telemetry.js";
 import { handleToolCall, type ServerContext } from "../../src/server-tools.js";
 import type { ToolDefinition } from "../../src/tool-generator.js";
 
@@ -143,19 +144,21 @@ describe("BimpClient error bodies and retry", () => {
 });
 
 describe("telemetry redaction in the client", () => {
-  const file = join(tmpdir(), `bimp-mcp-redact-${process.pid}.jsonl`);
+  let state: string;
+  let file: string;
   beforeEach(() => {
     mockFetch.mockReset();
     mockLogin();
-    process.env.BIMP_MCP_LOG_FILE = file;
-    rmSync(file, { force: true });
+    state = mkdtempSync(join(tmpdir(), "bimp-mcp-redact-"));
+    file = join(state, "log.jsonl");
   });
   afterEach(() => {
-    delete process.env.BIMP_MCP_LOG_FILE;
-    rmSync(file, { force: true });
+    setTelemetry(null);
+    rmSync(state, { recursive: true, force: true });
   });
 
-  it("logRequest writes redacted params", async () => {
+  it("BIMP_MCP_LOG_FILE receives a v2 request line with secrets hidden", async () => {
+    initTelemetry({ BIMP_MCP_LOG_FILE: file, XDG_STATE_HOME: state }, state);
     mockFetch.mockResolvedValueOnce(okResp);
     await newClient().request("POST", "/org2/webhook/api-upsert", {
       secret: "s",
@@ -165,9 +168,10 @@ describe("telemetry redaction in the client", () => {
     expect(existsSync(file)).toBe(true);
     const lines = readFileSync(file, "utf-8").trim().split("\n");
     expect(lines).toHaveLength(1);
-    const entry = JSON.parse(lines[0]) as { path: string; params: string };
-    expect(entry.path).toBe("/org2/webhook/api-upsert");
-    expect(JSON.parse(entry.params)).toEqual({ secret: "***", url: "u", extraHeaders: "***" });
+    const entry = JSON.parse(lines[0]) as { v: number; ev: string; path: string; params: unknown };
+    expect(entry).toMatchObject({ v: 2, ev: "request", path: "/org2/webhook/api-upsert" });
+    expect(entry.params).toEqual({ secret: "<secret>", url: "<str>", extraHeaders: "<secret>" });
+    expect(readFileSync(file, "utf-8")).not.toContain('"u"');
   });
 });
 

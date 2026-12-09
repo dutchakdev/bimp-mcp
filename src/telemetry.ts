@@ -72,6 +72,8 @@ const ARRAY_KEEP = 3;
 /** Allowlisted string lists (e.g. `fields`) stay readable up to this length. */
 const ALLOWLIST_ARRAY_KEEP = 20;
 const MAX_DEPTH = 8;
+/** Keys whose values are hidden entirely, even numbers or objects. */
+const SENSITIVE_KEY = /secret|password|token|authorization|authkey|extraheaders/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function expandHome(p: string, home: string): string {
@@ -96,7 +98,8 @@ function maskString(s: string): string {
 }
 
 export function shapeOf(value: unknown, key?: string, depth = 0): unknown {
-  if (value === null || value === undefined) return value ?? null;
+  if (value === null || value === undefined) return null;
+  if (key !== undefined && SENSITIVE_KEY.test(key)) return "<secret>";
   const allowed = key !== undefined && ALLOWLIST.has(key);
   if (typeof value === "string") return allowed ? value : maskString(value);
   if (typeof value === "number" || typeof value === "boolean") return value;
