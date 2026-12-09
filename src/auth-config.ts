@@ -48,7 +48,8 @@ export interface EnvFileResult {
  * (ChatGPT's embedded Codex in cloud environments does). This lets the server
  * find its settings on its own: an explicit BIMP_MCP_ENV_FILE always loads;
  * the default `$XDG_CONFIG_HOME/bimp-mcp/bimp.env` (or `~/.config/...`) loads
- * only when no auth variables were passed. Existing variables always win.
+ * fully when no auth variables were passed, and only its BIMP_MCP_* options
+ * otherwise. Existing variables always win.
  */
 export function envFileFallback(
   env: Env,
@@ -56,11 +57,14 @@ export function envFileFallback(
   readFile: (path: string) => string | null
 ): EnvFileResult {
   const explicit = env.BIMP_MCP_ENV_FILE?.trim();
+  // A client that passed its own auth still gets the machine-wide BIMP_MCP_*
+  // options (telemetry, flags) from the default file, but never its auth.
+  let optionsOnly = false;
   let path: string;
   if (explicit) {
     path = explicit.startsWith("~/") ? `${home}/${explicit.slice(2)}` : explicit;
   } else {
-    if (AUTH_VARS.some((k) => isSet(env[k]))) return { loadedFrom: null, values: {} };
+    optionsOnly = AUTH_VARS.some((k) => isSet(env[k]));
     const configHome = env.XDG_CONFIG_HOME?.trim() || `${home}/.config`;
     path = `${configHome}/bimp-mcp/bimp.env`;
   }
@@ -72,8 +76,11 @@ export function envFileFallback(
 
   const values: Record<string, string> = {};
   for (const [k, v] of Object.entries(parseEnvFile(text))) {
-    if (!isSet(env[k])) values[k] = v;
+    if (k === "BIMP_MCP_ENV_FILE" || isSet(env[k])) continue;
+    if (optionsOnly && !k.startsWith("BIMP_MCP_")) continue;
+    values[k] = v;
   }
+  if (optionsOnly && Object.keys(values).length === 0) return { loadedFrom: null, values: {} };
   return { loadedFrom: path, values };
 }
 

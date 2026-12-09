@@ -74,14 +74,21 @@ describe("envFileFallback", () => {
     expect(r.values.BIMP_AUTH_KEY).toBe("bimp_secret");
   });
 
-  it("skips the default file when the client already configured auth", () => {
-    const r = envFileFallback(
-      { BIMP_EMAIL: "a@b.c", BIMP_PASSWORD: "p" },
-      HOME,
-      reader({ [DEFAULT_FILE]: FILE_TEXT })
-    );
-    expect(r.loadedFrom).toBeNull();
-    expect(r.values).toEqual({});
+  it("loads only BIMP_MCP_* options from the default file when the client passed auth", () => {
+    const text = FILE_TEXT + "\nBIMP_MCP_TELEMETRY=on\nBIMP_MCP_ENV_FILE=/elsewhere.env\n";
+    const r = envFileFallback({ BIMP_EMAIL: "a@b.c", BIMP_PASSWORD: "p" }, HOME, reader({ [DEFAULT_FILE]: text }));
+    expect(r.loadedFrom).toBe(DEFAULT_FILE);
+    expect(r.values).toEqual({ BIMP_MCP_TELEMETRY: "on" });
+  });
+
+  it("reports nothing loaded when the client passed auth and the file has no BIMP_MCP_* options", () => {
+    const r = envFileFallback({ BIMP_EMAIL: "a@b.c", BIMP_PASSWORD: "p" }, HOME, reader({ [DEFAULT_FILE]: FILE_TEXT }));
+    expect(r).toEqual({ loadedFrom: null, values: {} });
+  });
+
+  it("never applies BIMP_MCP_ENV_FILE from inside a file", () => {
+    const r = envFileFallback({}, HOME, reader({ [DEFAULT_FILE]: "BIMP_MCP_ENV_FILE=/x.env\nBIMP_AUTH_KEY=k" }));
+    expect(r.values).toEqual({ BIMP_AUTH_KEY: "k" });
   });
 
   it("honours XDG_CONFIG_HOME", () => {
