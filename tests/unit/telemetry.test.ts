@@ -1,0 +1,364 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtempSync, readFileSync, readdirSync, statSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  Telemetry,
+  classifyToolError,
+  fingerprint,
+  getTelemetry,
+  initTelemetry,
+  noteResult,
+  recordRequest,
+  resolveTelemetrySink,
+  setTelemetry,
+  shapeOf,
+  type RequestRecord,
+} from "../../src/telemetry.js";
+import { BimpApiError, READ_ONLY_COPY } from "../../src/errors.js";
+import { DIRECT_AUTH_MISSING } from "../../src/client.js";
+
+const UUID = "7f2c1e9a-3b4d-4c5e-8f60-112233445566";
+const HOME = "/home/u";
+
+function req(over: Partial<RequestRecord> = {}): RequestRecord {
+  return {
+    method: "POST",
+    path: "/org2/salesInvoice/api-readList",
+    params: { count: 100 },
+    status: 200,
+    latencyMs: 120,
+    authMs: 5,
+    bytes: 2048,
+    attempts: 1,
+    refreshed: false,
+    ...over,
+  };
+}
+
+function capture() {
+  const lines: Array<{ path: string; event: Record<string, unknown> }> = [];
+  const write = (path: string, line: string) => lines.push({ path, event: JSON.parse(line) });
+  return { lines, write };
+}
+
+const ok = (text: string) => ({ content: [{ type: "text", text }] });
+
+afterEach(() => setTelemetry(null));
+
+describe("resolveTelemetrySink", () => {
+  it("is off by default", () => {
+    expect(resolveTelemetrySink({}, HOME)).toBeNull();
+    expect(resolveTelemetrySink({ BIMP_MCP_TELEMETRY: "off" }, HOME)).toBeNull();
+    expect(resolveTelemetrySink({ BIMP_MCP_TELEMETRY: "" }, HOME)).toBeNull();
+  });
+
+  it("turns on with on / TRUE / 1 / yes into the default state dir", () => {
+    for (const v of ["on", "TRUE", "1", " yes "]) {
+      expect(resolveTelemetrySink({ BIMP_MCP_TELEMETRY: v }, HOME)).toEqual({
+        kind: "daily",
+        dir: "/home/u/.local/state/bimp-mcp/telemetry",
+      });
+    }
+  });
+
+  it("prefers BIMP_MCP_TELEMETRY_DIR, then XDG_STATE_HOME", () => {
+    expect(
+      resolveTelemetrySink({ BIMP_MCP_TELEMETRY: "on", XDG_STATE_HOME: "/xdg" }, HOME)
+    ).toEqual({ kind: "daily", dir: "/xdg/bimp-mcp/telemetry" });
+    expect(
+      resolveTelemetrySink(
+        { BIMP_MCP_TELEMETRY: "on", XDG_STATE_HOME: "/xdg", BIMP_MCP_TELEMETRY_DIR: "~/t" },
+        HOME
+      )
+    ).toEqual({ kind: "daily", dir: "/home/u/t" });
+  });
+
+  it("BIMP_MCP_LOG_FILE wins and works without BIMP_MCP_TELEMETRY", () => {
+    expect(resolveTelemetrySink({ BIMP_MCP_LOG_FILE: "/tmp/x.jsonl" }, HOME)).toEqual({
+      kind: "file",
+      path: "/tmp/x.jsonl",
+    });
+    expect(
+      resolveTelemetrySink({ BIMP_MCP_LOG_FILE: "/tmp/x.jsonl", BIMP_MCP_TELEMETRY: "on" }, HOME)
+    ).toEqual({ kind: "file", path: "/tmp/x.jsonl" });
+  });
+});
+
+describe("shapeOf", () => {
+  it("masks strings and keeps numbers, booleans and null", () => {
+    expect(shapeOf({ name: "ТОВ Ромашка", uuid: UUID, count: 100, light: true, x: null })).toEqual({
+      name: "<str>",
+      uuid: "<uuid>",
+      count: 100,
+      light: true,
+      x: null,
+    });
+  });
+
+  it("keeps allowlisted keys", () => {
+    expect(
+      shapeOf({
+        tool_name: "bimp_salesInvoice_readList",
+        entity: "salesInvoice",
+        mode: "abc",
+        fields: ["uuid", "name", "article", "price"],
+        dateFrom: "2026-01-01",
+        params: { tool: "bimp_x", comment: "secret" },
+      })
+    ).toEqual({
+      tool_name: "bimp_salesInvoice_readList",
+      entity: "salesInvoice",
+      mode: "abc",
+      fields: ["uuid", "name", "article", "price"],
+      dateFrom: "2026-01-01",
+      params: { tool: "bimp_x", comment: "<str>" },
+    });
+  });
+
+  it("long arrays collapse", () => {
+    const uuids = Array.from({ length: 5000 }, () => UUID);
+    expect(shapeOf({ uuids })).toEqual({ uuids: { $len: 5000, $of: "<uuid>" } });
+    expect(shapeOf([1, 2, 3])).toEqual([1, 2, 3]);
+    expect(shapeOf([{ a: "x" }, {}, {}, {}])).toEqual({ $len: 4, $of: { a: "<str>" } });
+    expect(JSON.stringify(shapeOf({ uuids })).length).toBeLessThan(60);
+  });
+});
+
+describe("fingerprint", () => {
+  it("is stable across key order, salted, 16 hex chars", () => {
+    const a = fingerprint({ b: 1, a: { y: [1, 2], x: "s" } }, "salt");
+    const b = fingerprint({ a: { x: "s", y: [1, 2] }, b: 1 }, "salt");
+    expect(a).toBe(b);
+    expect(a).toMatch(/^[0-9a-f]{16}$/);
+    expect(fingerprint({ b: 1 }, "other")).not.toBe(fingerprint({ b: 1 }, "salt"));
+    expect(fingerprint({ b: 2 }, "salt")).not.toBe(fingerprint({ b: 1 }, "salt"));
+  });
+});
+
+describe("classifyToolError", () => {
+  it("maps the server's real error copies", () => {
+    expect(classifyToolError("Unknown tool: bimp_x. Use bimp_api_schema with entity to list operations.")).toBe(
+      "unknown_tool"
+    );
+    expect(classifyToolError("Unknown entity: foo.")).toBe("unknown_tool");
+    expect(classifyToolError(READ_ONLY_COPY)).toBe("read_only");
+    expect(classifyToolError(`Error: bimp_x_create is not a read operation. ${READ_ONLY_COPY}`)).toBe("read_only");
+    expect(classifyToolError("bimp_salesInvoice_create is a write operation. Use bimp_api_write.")).toBe(
+      "write_route"
+    );
+    expect(classifyToolError("Error: bimp_x_create is not a read operation. Use bimp_api_write for write operations.")).toBe(
+      "write_route"
+    );
+    expect(
+      classifyToolError(new BimpApiError(422, "POST", "/org2/x/api-create", [], [], "bad").message)
+    ).toBe("bimp_4xx");
+    expect(classifyToolError("BIMP 503 POST /org2/x/api-readList: down")).toBe("bimp_5xx");
+    expect(classifyToolError(`Error: ${DIRECT_AUTH_MISSING}`)).toBe("auth");
+    expect(classifyToolError("Error: BIMP auth service error: 403 on GET /v1/token")).toBe("auth");
+    expect(classifyToolError("Error: BIMP login failed: check BIMP_EMAIL/BIMP_PASSWORD")).toBe("auth");
+    expect(classifyToolError("Error: fetch failed")).toBe("transport");
+    expect(classifyToolError("Error: something odd")).toBe("other");
+  });
+});
+
+describe("Telemetry", () => {
+  const now = () => new Date("2026-12-09T10:00:00.000Z");
+
+  it("runTool writes one tool event with counters", async () => {
+    const { lines, write } = capture();
+    const t = new Telemetry({ sink: { kind: "daily", dir: "/d" }, salt: "s", host: "m1", now, write });
+    setTelemetry(t);
+    const args = { tool_name: "bimp_salesInvoice_readList", params: { count: 100, comment: "x" } };
+    const res = await t.runTool("bimp_api", args, async () => {
+      recordRequest(req());
+      recordRequest(req({ attempts: 3, refreshed: true, latencyMs: 80, authMs: 7, bytes: 1000 }));
+      noteResult({ truncated: { total: 500, returned: 120 }, items: 500 });
+      return ok("abcdef");
+    });
+    expect(res).toEqual(ok("abcdef"));
+    const tools = lines.filter((l) => l.event.ev === "tool");
+    const requests = lines.filter((l) => l.event.ev === "request");
+    expect(tools).toHaveLength(1);
+    expect(requests).toHaveLength(2);
+    expect(lines.every((l) => l.path === "/d/m1-2026-12-09.jsonl")).toBe(true);
+    const ev = tools[0].event;
+    expect(ev).toMatchObject({
+      v: 2,
+      ev: "tool",
+      ts: "2026-12-09T10:00:00.000Z",
+      session: t.session,
+      tool: "bimp_api",
+      op: "bimp_salesInvoice_readList",
+      args: { tool_name: "bimp_salesInvoice_readList", params: { count: 100, comment: "<str>" } },
+      ok: true,
+      outChars: 6,
+      truncated: { total: 500, returned: 120 },
+      items: 500,
+      requests: 2,
+      retries: 2,
+      refreshes: 1,
+      bimpMs: 200,
+      authMs: 12,
+      bimpBytes: 3048,
+    });
+    expect(ev.fp).toBe(fingerprint(args, "s"));
+    expect(typeof ev.durationMs).toBe("number");
+    expect(ev.error).toBeUndefined();
+    expect(requests[0].event).toMatchObject({
+      v: 2,
+      ev: "request",
+      call: ev.call,
+      method: "POST",
+      path: "/org2/salesInvoice/api-readList",
+      params: { count: 100 },
+      status: 200,
+    });
+  });
+
+  it("records error kind for isError results and for throws", async () => {
+    const { lines, write } = capture();
+    const t = new Telemetry({ sink: { kind: "file", path: "/f.jsonl" }, salt: "s", now, write });
+    await t.runTool("bimp_api", {}, async () => ({
+      content: [{ type: "text", text: "BIMP 404 POST /org2/x/api-read: nope" }],
+      isError: true,
+    }));
+    await expect(
+      t.runTool("bimp_fetch_all", { tool: "bimp_x_readList" }, async () => {
+        throw new Error("fetch failed");
+      })
+    ).rejects.toThrow("fetch failed");
+    const tools = lines.map((l) => l.event).filter((e) => e.ev === "tool");
+    expect(tools[0]).toMatchObject({ ok: false, error: "bimp_4xx" });
+    expect(tools[1]).toMatchObject({ ok: false, error: "transport", op: "bimp_x_readList" });
+    expect(lines.every((l) => l.path === "/f.jsonl")).toBe(true);
+  });
+
+  it("concurrent calls keep their own counters", async () => {
+    const { lines, write } = capture();
+    const t = new Telemetry({ sink: { kind: "file", path: "/f" }, salt: "s", now, write });
+    setTelemetry(t);
+    const tick = () => new Promise((r) => setTimeout(r, 1));
+    const a = t.runTool("a", {}, async () => {
+      for (let i = 0; i < 3; i++) {
+        await tick();
+        recordRequest(req());
+      }
+      return ok("a");
+    });
+    const b = t.runTool("b", {}, async () => {
+      await tick();
+      recordRequest(req());
+      return ok("b");
+    });
+    await Promise.all([a, b]);
+    const tools = Object.fromEntries(
+      lines.map((l) => l.event).filter((e) => e.ev === "tool").map((e) => [e.tool, e])
+    );
+    expect(tools.a.requests).toBe(3);
+    expect(tools.b.requests).toBe(1);
+    const reqs = lines.map((l) => l.event).filter((e) => e.ev === "request");
+    expect(reqs.filter((r) => r.call === tools.a.call)).toHaveLength(3);
+    expect(reqs.filter((r) => r.call === tools.b.call)).toHaveLength(1);
+  });
+
+  it("write failure never breaks the call", async () => {
+    const t = new Telemetry({
+      sink: { kind: "file", path: "/f" },
+      salt: "s",
+      now,
+      write: () => {
+        throw new Error("ENOSPC");
+      },
+    });
+    setTelemetry(t);
+    t.started({ server: "0.7.2", client: null, auth: "direct", writeSplit: true, readOnly: false, tools: 15 });
+    const res = await t.runTool("bimp_api", {}, async () => {
+      recordRequest(req());
+      return ok("fine");
+    });
+    expect(res).toEqual(ok("fine"));
+  });
+
+  it("request outside a call has call null; noteResult outside a call is a no-op", () => {
+    const { lines, write } = capture();
+    setTelemetry(new Telemetry({ sink: { kind: "file", path: "/f" }, salt: "s", now, write }));
+    noteResult({ items: 3 });
+    recordRequest(req({ status: 0, error: "transport" }));
+    expect(lines).toHaveLength(1);
+    expect(lines[0].event).toMatchObject({ ev: "request", call: null, status: 0, error: "transport" });
+  });
+
+  it("started() writes the session event", () => {
+    const { lines, write } = capture();
+    const t = new Telemetry({ sink: { kind: "file", path: "/f" }, salt: "s", host: "omarchy", now, write });
+    t.started({
+      server: "0.7.2",
+      client: { name: "claude-code", version: "2.1.0" },
+      auth: "service",
+      writeSplit: true,
+      readOnly: false,
+      tools: 15,
+    });
+    expect(lines[0].event).toEqual({
+      v: 2,
+      ev: "session",
+      ts: "2026-12-09T10:00:00.000Z",
+      session: t.session,
+      server: "0.7.2",
+      client: { name: "claude-code", version: "2.1.0" },
+      auth: "service",
+      writeSplit: true,
+      readOnly: false,
+      tools: 15,
+      node: process.version,
+      platform: process.platform,
+      host: "omarchy",
+    });
+  });
+
+  it("recordRequest and noteResult are no-ops without an active instance", () => {
+    expect(getTelemetry()).toBeNull();
+    expect(() => recordRequest(req())).not.toThrow();
+    expect(() => noteResult({ items: 1 })).not.toThrow();
+  });
+});
+
+describe("initTelemetry", () => {
+  let tmp: string | null = null;
+  afterEach(() => {
+    if (tmp) rmSync(tmp, { recursive: true, force: true });
+    tmp = null;
+  });
+
+  it("returns null and touches nothing when off", () => {
+    tmp = mkdtempSync(join(tmpdir(), "bimp-tel-"));
+    expect(initTelemetry({ XDG_STATE_HOME: tmp }, tmp)).toBeNull();
+    expect(readdirSync(tmp)).toEqual([]);
+    expect(getTelemetry()).toBeNull();
+  });
+
+  it("creates the dir (700) and salt (600), reuses the salt, sets the active instance", () => {
+    tmp = mkdtempSync(join(tmpdir(), "bimp-tel-"));
+    const env = { BIMP_MCP_TELEMETRY: "on", XDG_STATE_HOME: tmp };
+    const t = initTelemetry(env, tmp);
+    expect(t).not.toBeNull();
+    expect(getTelemetry()).toBe(t);
+    const dir = join(tmp, "bimp-mcp", "telemetry");
+    const saltPath = join(tmp, "bimp-mcp", "telemetry-salt");
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    expect(statSync(saltPath).mode & 0o777).toBe(0o600);
+    const salt = readFileSync(saltPath, "utf8").trim();
+    expect(salt).toMatch(/^[0-9a-f]{64}$/);
+    initTelemetry(env, tmp);
+    expect(readFileSync(saltPath, "utf8").trim()).toBe(salt);
+  });
+
+  it("returns null when the directory cannot be created", () => {
+    tmp = mkdtempSync(join(tmpdir(), "bimp-tel-"));
+    const blocker = join(tmp, "file");
+    writeFileSync(blocker, "x");
+    expect(initTelemetry({ BIMP_MCP_TELEMETRY: "on", BIMP_MCP_TELEMETRY_DIR: join(blocker, "sub"), XDG_STATE_HOME: tmp }, tmp)).toBeNull();
+    expect(getTelemetry()).toBeNull();
+  });
+});
