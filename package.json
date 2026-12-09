@@ -5,7 +5,8 @@
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "bimp-mcp": "dist/index.js"
+    "bimp-mcp": "dist/index.js",
+    "bimp-mcp-telemetry": "dist/telemetry-report-cli.js"
   },
   "files": [
     "dist",
@@ -27,6 +28,7 @@
     "spec:check": "tsx scripts/sync-spec.ts --check",
     "smoke:readonly": "npm run build && tsx --env-file=.env scripts/smoke-readonly.ts",
     "demo:nomenclatures": "tsx scripts/demo-nomenclatures.ts",
+    "telemetry:report": "tsx src/telemetry-report-cli.ts",
     "release": "./scripts/release.sh",
     "release:patch": "./scripts/release.sh patch",
     "release:minor": "./scripts/release.sh minor",

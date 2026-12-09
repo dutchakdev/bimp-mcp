@@ -85,12 +85,17 @@ function stateDir(env: Env, home: string): string {
   return join(xdg || join(home, ".local", "state"), "bimp-mcp");
 }
 
+/** Where daily files go: BIMP_MCP_TELEMETRY_DIR, else the XDG state dir. */
+export function telemetryDir(env: Env, home: string): string {
+  const dir = env.BIMP_MCP_TELEMETRY_DIR?.trim();
+  return dir ? expandHome(dir, home) : join(stateDir(env, home), "telemetry");
+}
+
 export function resolveTelemetrySink(env: Env, home: string): TelemetrySink | null {
   const file = env.BIMP_MCP_LOG_FILE?.trim();
   if (file) return { kind: "file", path: expandHome(file, home) };
   if (!ON.has((env.BIMP_MCP_TELEMETRY ?? "").trim().toLowerCase())) return null;
-  const dir = env.BIMP_MCP_TELEMETRY_DIR?.trim();
-  return { kind: "daily", dir: dir ? expandHome(dir, home) : join(stateDir(env, home), "telemetry") };
+  return { kind: "daily", dir: telemetryDir(env, home) };
 }
 
 function maskString(s: string): string {
