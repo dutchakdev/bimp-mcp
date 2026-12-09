@@ -19,7 +19,8 @@ function json(body: unknown, status = 200) {
 }
 
 type Init = { body?: string; headers: Record<string, string> };
-type Routes = Record<string, (body: Record<string, unknown>, init: Init) => ReturnType<typeof json>>;
+type Reply = ReturnType<typeof json>;
+type Routes = Record<string, (body: Record<string, unknown>, init: Init) => Reply | Promise<Reply>>;
 
 function route(routes: Routes) {
   mockFetch.mockImplementation(async (url: string, init: Init) => {
@@ -172,6 +173,55 @@ describe("direct auth company switching", () => {
       data: Array<{ token: string }>;
     };
     expect(selected.at(-1)).toEqual({ uuid: "u-hey" });
+    expect(res.data[0].token).toBe("token-u-hey");
+  });
+});
+
+describe("direct auth switch racing a token refresh", () => {
+  beforeEach(() => {
+    mockFetch.mockReset();
+  });
+
+  it("does not let a slow refresh overwrite a company switch made meanwhile", async () => {
+    let rejectNext = false;
+    let holdOriginalSelect = false;
+    let releaseHeldSelect: (() => void) | undefined;
+    route({
+      "/org2/auth/api-login": () => json({ success: true, data: { accessToken: "a", refreshToken: "r" } }),
+      "/org2/auth/api-refresh": () => json({ success: true, data: { accessToken: "a2", refreshToken: "r2" } }),
+      "/org2/auth/api-selectCompany": (body) => {
+        const reply = json({ success: true, data: { companyAccessToken: `token-${body.code ?? body.uuid}` } });
+        if (holdOriginalSelect && body.code === "000001398") {
+          holdOriginalSelect = false;
+          return new Promise<Reply>((resolve) => {
+            releaseHeldSelect = () => resolve(reply);
+          });
+        }
+        return reply;
+      },
+      "/org2/warehouse/api-readList": (_body, init) => {
+        if (rejectNext) {
+          rejectNext = false;
+          return json({}, 401);
+        }
+        return json({ success: true, data: [{ token: init.headers["access-token"] }] });
+      },
+    });
+    const client = new BimpClient({ email: "e", password: "p", companyCode: "000001398" });
+    await client.request("POST", "/org2/warehouse/api-readList", {});
+
+    rejectNext = true;
+    holdOriginalSelect = true;
+    const inFlight = client.request("POST", "/org2/warehouse/api-readList", {}); // 401 → refresh, select held
+    await vi.waitFor(() => expect(releaseHeldSelect).toBeDefined());
+    const switching = client.switchCompany("u-hey");
+    await new Promise((r) => setTimeout(r, 0));
+    releaseHeldSelect!();
+    await Promise.all([inFlight, switching]);
+
+    const res = (await client.request("POST", "/org2/warehouse/api-readList", {})) as {
+      data: Array<{ token: string }>;
+    };
     expect(res.data[0].token).toBe("token-u-hey");
   });
 });

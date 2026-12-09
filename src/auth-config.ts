@@ -20,15 +20,12 @@ export function parseEnvFile(text: string): Record<string, string> {
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim().replace(/^export\s+/, "");
     if (!KEY_RE.test(key)) continue;
-    let value = line.slice(eq + 1).trim();
-    const quote = value[0];
-    const close = quote === '"' || quote === "'" ? value.indexOf(quote, 1) : -1;
-    if (close > 0) {
-      value = value.slice(1, close);
-    } else {
-      value = value.replace(/\s+#.*$/, "");
-    }
-    out[key] = value;
+    // Look for the comment before trimming: in `KEY= # note` the space after `=` counts.
+    const rest = line.slice(eq + 1);
+    const start = rest.trimStart();
+    const quote = start[0];
+    const close = quote === '"' || quote === "'" ? start.indexOf(quote, 1) : -1;
+    out[key] = close > 0 ? start.slice(1, close) : rest.replace(/\s#.*$/, "").trim();
   }
   return out;
 }
@@ -102,9 +99,10 @@ export function resolveAuthConfig(env: Env): ResolvedAuthConfig {
     mode = inferService ? "service" : "direct";
     source = inferService ? "inferred from BIMP_AUTH_KEY" : "default";
   } else {
-    // Echo short typos ("servcie") to help, but never something that may be a pasted key.
-    const shown = /^[A-Za-z_-]{1,20}$/.test(raw) ? `"${raw}"` : `a ${raw.length}-character value (not shown)`;
-    throw new Error(`BIMP_AUTH_PROVIDER must be "service" or "direct", got ${shown}`);
+    // Never echo the value: a misplaced key or password lands in the client's log.
+    throw new Error(
+      `BIMP_AUTH_PROVIDER must be "service" or "direct", got an unrecognized ${raw.length}-character value (not shown)`
+    );
   }
 
   const config: BimpClientConfig =

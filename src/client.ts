@@ -382,6 +382,8 @@ class DirectAuthProvider implements AuthProvider {
   private tokens: TokenState | null = null;
   private loginPromise: Promise<void> | null = null;
   private active: string;
+  /** Login, refresh and switch run one at a time, so a slow one cannot overwrite a newer session. */
+  private sessionQueue: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly config: DirectBimpClientConfig,
@@ -392,6 +394,12 @@ class DirectAuthProvider implements AuthProvider {
 
   async activeCompany(): Promise<string | null> {
     return this.active || null;
+  }
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.sessionQueue.then(fn);
+    this.sessionQueue = run.catch(() => undefined);
+    return run;
   }
 
   /** selectCompany body for the active company: UUIDs contain "-", codes do not. */
@@ -405,7 +413,7 @@ class DirectAuthProvider implements AuthProvider {
   }
 
   async handleRejectedToken(): Promise<void> {
-    await this.refreshAuth();
+    await this.serialize(() => this.refreshAuth());
   }
 
   isRejectedTokenStatus(status: number): boolean {
@@ -413,24 +421,26 @@ class DirectAuthProvider implements AuthProvider {
   }
 
   async switchCompany(codeOrUuid: string): Promise<void> {
-    if (!this.tokens) {
-      throw new Error("Must be logged in before switching company");
-    }
-    const resp = await this.fetchBimp(
-      "POST",
-      "/org2/auth/api-selectCompany",
-      this.selectBody(codeOrUuid),
-      { "access-token": this.tokens.accessToken }
-    );
-    const json = (await resp.json()) as {
-      success: boolean;
-      data: { companyAccessToken: string };
-    };
-    if (!json.success) {
-      throw new Error("Failed to switch company");
-    }
-    this.tokens.companyAccessToken = json.data.companyAccessToken;
-    this.active = codeOrUuid;
+    await this.serialize(async () => {
+      if (!this.tokens) {
+        throw new Error("Must be logged in before switching company");
+      }
+      const resp = await this.fetchBimp(
+        "POST",
+        "/org2/auth/api-selectCompany",
+        this.selectBody(codeOrUuid),
+        { "access-token": this.tokens.accessToken }
+      );
+      const json = (await resp.json()) as {
+        success: boolean;
+        data: { companyAccessToken: string };
+      };
+      if (!json.success) {
+        throw new Error("Failed to switch company");
+      }
+      this.tokens.companyAccessToken = json.data.companyAccessToken;
+      this.active = codeOrUuid;
+    });
   }
 
   private async ensureAuthenticated(): Promise<void> {
@@ -439,7 +449,7 @@ class DirectAuthProvider implements AuthProvider {
       await this.loginPromise;
       return;
     }
-    this.loginPromise = this.login();
+    this.loginPromise = this.serialize(() => (this.tokens ? Promise.resolve() : this.login()));
     try {
       await this.loginPromise;
     } finally {

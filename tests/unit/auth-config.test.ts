@@ -43,6 +43,10 @@ describe("parseEnvFile", () => {
     expect(parseEnvFile(`P="a=b#c" # note\nQ='x # y'`)).toEqual({ P: "a=b#c", Q: "x # y" });
   });
 
+  it("treats a comment right after = as an empty value, like a shell", () => {
+    expect(parseEnvFile("A= # use default\nB=#hash")).toEqual({ A: "", B: "#hash" });
+  });
+
   it("reads CRLF files", () => {
     expect(parseEnvFile("A=1\r\nB=2\r\n")).toEqual({ A: "1", B: "2" });
   });
@@ -162,21 +166,17 @@ describe("resolveAuthConfig", () => {
     expect(r.config).toMatchObject({ authProvider: "direct", email: "a@b.c" });
   });
 
-  it("rejects an unknown provider value and shows a short typo", () => {
-    expect(() => resolveAuthConfig({ BIMP_AUTH_PROVIDER: "servcie" })).toThrow(
-      'BIMP_AUTH_PROVIDER must be "service" or "direct", got "servcie"'
-    );
-  });
-
-  it("does not echo a long value, which may be a pasted secret", () => {
-    const secret = "bimp_" + "x".repeat(40);
-    let message = "";
-    try {
-      resolveAuthConfig({ BIMP_AUTH_PROVIDER: secret });
-    } catch (e) {
-      message = (e as Error).message;
+  it.each(["servcie", "hunter", "bimp_" + "x".repeat(40)])(
+    "rejects an unknown provider value without echoing it (%#), since it may be a pasted secret",
+    (value) => {
+      let message = "";
+      try {
+        resolveAuthConfig({ BIMP_AUTH_PROVIDER: value });
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect(message).toMatch(/^BIMP_AUTH_PROVIDER must be "service" or "direct"/);
+      expect(message).not.toContain(value);
     }
-    expect(message).toMatch(/^BIMP_AUTH_PROVIDER must be "service" or "direct"/);
-    expect(message).not.toContain("xxxx");
-  });
+  );
 });

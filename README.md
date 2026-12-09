@@ -144,7 +144,7 @@ That runner reads the MCP config only when it starts: after changing it, quit Ch
 }
 ```
 
-`organizations` are the legal entities inside the company (ТОВ/ФОП), not companies. In service mode the active company comes from bimp-auth (`/v1/status`); if that call fails, `company` is `null` and the list is still returned. If reading organizations fails, `organizations` is `[]`. A failure of the company list itself (bad key, login error, `success: false`) is reported as a tool error. 0.7.0 returned `{ mode, activeOrganization, note }` here in service mode, where `activeOrganization` was the legal entity of the latest sales invoice.
+`organizations` are the legal entities inside the company (ТОВ/ФОП), not companies. In service mode the active company comes from bimp-auth (`/v1/status`); if that call fails, `company` is `null` and the list is still returned. `organizations` lists up to 2,000 entities; if reading them fails, it is `[]`. A failure of the company list itself (bad key, login error, `success: false`) is reported as a tool error. 0.7.0 returned `{ mode, activeOrganization, note }` here in service mode, where `activeOrganization` was the legal entity of the latest sales invoice.
 
 ## Quick Start (from source)
 
